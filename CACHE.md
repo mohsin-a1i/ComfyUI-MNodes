@@ -1,0 +1,44 @@
+# Cache
+
+All temporary files live directly in `ComfyUI/input/cache`. There are no subdirectories, hidden filenames, or cache format versions. `index.json` records published results, sources, settings, dependencies, reuse signatures, and temporary workspaces. Its revision counter invalidates ComfyUI loader outputs when retained media is removed.
+
+## Lifetime
+
+Cleanup runs once, before a workflow containing MNodes starts and before ComfyUI checks cached node outputs:
+
+1. Match the upcoming loader, placement, and reference inputs to media reuse signatures.
+2. Validate matching files and their dependencies. Keep valid matches and explicitly selected cache sources.
+3. Remove other results, inactive work, and unused locks. Active writers are protected. Windows files held open are retried on a later sweep.
+
+Success, failure, and Stop do not delete working files. Generation data is never resumed or reused between runs. User originals outside the cache, uploads in `input/image`, and saved files in `output` are unaffected.
+
+## Files
+
+`<key>` is a content/settings hash. `work-<id>-` groups temporary files without a directory.
+
+| Filename / operation | Purpose |
+| --- | --- |
+| `<key>.png` / ingest-image | Single image tensor saved to disk |
+| `<key>.png` or `.mkv` / ingest-mask | 16-bit static or temporal mask |
+| `<key>.png` / image-crop | Processed image shared by Load Image and its consumers |
+| `<key>.png` / image-preview | Browser fallback for formats such as TIFF; common formats use originals |
+| `<key>.png` / video-frame | Processed first/last frame, shared by preview and output |
+| `<key>.mkv` / ingest-video-rgb16, ingest-encoded-video, ingest-native-video | Tensor, encoded stream, or native video saved to disk |
+| `<key>.mkv` / download-video | Downloaded URL section |
+| `<key>.mkv` / video-trim-crop | Processed video output |
+| `<key>.wav` / ingest-audio, audio-trim | Saved waveform or extracted/trimmed audio |
+| `work-<id>-*` | Pending results, encoder logs, downloader fragments, and cookie copies |
+| `work-<id>-chunk-<number>.mkv` | Generated H3 segment, excluding already emitted overlap |
+| `work-<id>-preview-chunk-<number>.mp4` | Browser playback of a completed segment |
+| `work-<id>-preview-draft-0.mp4`, `...-1.mp4` | Two alternating silent TinyVAE drafts, with atomic pending replacements |
+| `work-<id>-overlap.safetensors`, `...-overlap.pending` | Current run's overlap and its pending replacement |
+| `work-<id>-concat.txt`, `...-movie.mp4` | Assembly list and temporary final movie |
+| `index.json`, `mnodes-index.pending`, `lock-*.lock` | Atomic index updates and writer coordination |
+
+## Reuse
+
+A cache key includes operation, output type, source fingerprints, and effective settings or tensor content. Identical tensor inputs share one ingestion result. Equivalent crops share their processed file. Unchanged browser-compatible media uses its original file. Lookup validates the result and its sources before reuse.
+
+Video boundary frames use FFmpeg with the output crop, resize, and FPS filters. Preview extraction does not prepare a full video or download a URL section. Load Video reuses matching PNGs. Main crop previews show originals. Waveforms are calculated on demand without another cache file. H3 reference windows and outpainting do not create additional media cache files.
+
+Locks serialize writers and protect active work during cleanup. Reading an existing file does not require its writer lock; producing a preview does. Publication atomically replaces a pending result. All remaining work files wait for the next workflow-start sweep.
