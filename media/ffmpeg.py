@@ -1,12 +1,19 @@
 """Shared FFmpeg invocation and error reporting."""
 
 import subprocess
+from pathlib import Path
+from imageio_ffmpeg._utils import FNAME_PER_PLATFORM, _get_bin_dir, get_platform
 
-import imageio_ffmpeg
+
+def bundled_ffmpeg():
+    path = Path(_get_bin_dir()) / FNAME_PER_PLATFORM[get_platform()]
+    if not path.is_file():
+        raise RuntimeError("The imageio-ffmpeg package does not include an FFmpeg binary for this platform.")
+    return str(path)
 
 
 def run_ffmpeg(args, *, cancelled=None, input_data=None, capture=False):
-    command = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", *map(str, args)]
+    command = [bundled_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", *map(str, args)]
     if cancelled is not None:
         with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
             try:

@@ -283,7 +283,7 @@ class H3ChunkLatent(io.ComfyNode):
                                  width=video.shape[-1] * 16, height=video.shape[-2] * 16)
                 previous = load_overlap(run.workspace) if chunk.index else None
                 latent = compose_latent(config, chunk.chunk, placements, latent, previous)
-                positive = add_guides(config, chunk.chunk, placements, positive, latent)
+                positive = add_guides(config, chunk.chunk, placements, positive, latent, previous)
         return io.NodeOutput(positive, latent, preview_model(model, chunk))
 
 

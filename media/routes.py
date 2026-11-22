@@ -3,12 +3,14 @@
 import asyncio
 import subprocess
 import threading
+from pathlib import Path
 
 from aiohttp import web
 import av
 
 from .audio import audio_file, audio_info, audio_waveform
 from .cache import reusable_files
+from .downloads import PREVIEW_MAX_HEIGHT
 from .geometry import geometry
 from .image import image_info, image_preview
 from .paths import list_media, resolve_media
@@ -20,15 +22,15 @@ def register_routes(server):
     frame_slots = asyncio.Semaphore(1)
     frame_jobs = {}
 
-    async def preview(function, request):
-        key = (request.query.get("preview_id", ""), request.query.get("end", "0"))
+    async def preview(function, request, slots):
+        key = (request.path, request.query.get("preview_id", ""), request.query.get("end", "0"))
         cancelled = threading.Event()
         previous = frame_jobs.get(key)
         if previous is not None:
             previous.set()
         frame_jobs[key] = cancelled
         try:
-            async with frame_slots:
+            async with slots:
                 if cancelled.is_set() or request.transport is None or request.transport.is_closing():
                     raise InterruptedError("Preview request cancelled.")
                 task = asyncio.create_task(asyncio.to_thread(function, request.query, cancelled))
@@ -52,11 +54,11 @@ def register_routes(server):
                      (("crop_x", 0), ("crop_y", 0), ("crop_width", 1), ("crop_height", 1)))
         return crop, float(query.get("megapixels") or 0), query.get("format") or "none"
 
-    def route(path, file=False, frame=False):
+    def route(path, file=False, slots=None):
         def register(function):
             async def handler(request):
                 try:
-                    result = await preview(function, request) if frame else await asyncio.to_thread(function, request.query)
+                    result = await preview(function, request, slots) if slots else await asyncio.to_thread(function, request.query)
                     if file:
                         return web.FileResponse(result, headers={"Cache-Control": "no-store"})
                     return web.json_response(result)
@@ -79,13 +81,21 @@ def register_routes(server):
     def video(query):
         return resolve_media(query.get("file", ""))
 
+    @server.routes.get("/mnodes/media/hls.js")
+    async def hls_module(request):
+        # Windows can report .mjs as text/plain, which browsers reject for modules.
+        path = Path(__file__).resolve().parents[1] / "web" / "vendor" / "hls.min.mjs"
+        return web.FileResponse(path, headers={"Content-Type": "application/javascript"})
+
     @route("/mnodes/media/video-info")
     def video_metadata(query):
         info = inspect_source(query.get("source", ""), query.get("cookies", ""))
         return {"duration": info["duration"], "fps": info["fps"], "width": info["width"], "height": info["height"],
-                "playback": info["path"] if info["path"].startswith(("http://", "https://")) else ""}
+                "playback": info.get("playback", ""), "hls": info.get("hls", ""),
+                "hls_rendition": info.get("hls_rendition", ""),
+                "preview_max_height": PREVIEW_MAX_HEIGHT}
 
-    @route("/mnodes/media/video-frame", file=True, frame=True)
+    @route("/mnodes/media/video-frame", file=True, slots=frame_slots)
     def video_frame(query, cancelled):
         source = query.get("source", "")
         crop, megapixels, format = settings(query)

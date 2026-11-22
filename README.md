@@ -29,6 +29,8 @@ Requires a current ComfyUI with the V3 node API and native MiniMax H3 nodes. The
 
 Use `input/...` or `output/...` filenames in source fields. Image uploads go to `input/image`. Source and cookie fields offer autocomplete. Load Video also accepts HTTP(S) URLs and an optional Netscape cookie file.
 
+Remote previews use direct browser playback or [HLS.js](https://github.com/video-dev/hls.js). MNodes prefers the highest rendition up to 720p, or the smallest available above 720p. HLS hosts must allow browser requests for the playlist and its segments. Playback writes no video file. First and last frames use the highest source resolution with the requested crop, size, and format. FFmpeg downloads direct HLS playlists with audio, and yt-dlp handles other remote downloads.
+
 Image/video `megapixels` targets final pixel count in millions; 0 preserves the selected crop's scale. `format` offers `none`, `minimax`, and `qwen image 2.1`. The model formats align dimensions to multiples of 32; MiniMax video also uses 24 FPS. The main preview shows the original aspect ratio, with a crop overlay and final output resolution. First/last thumbnails show processed output frames.
 
 ## Timing and placements

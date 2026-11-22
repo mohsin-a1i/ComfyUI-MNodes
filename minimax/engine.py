@@ -92,8 +92,8 @@ def render_chunk(config, timeline, placements, chunk, workspace, save_tail, prev
     with diagnostics.stage("placements and guides", chunk):
         previous = load_overlap(workspace) if chunk.index else None
         latent = compose_latent(config, chunk, placements, latent, previous)
+        positive = add_guides(config, chunk, placements, positive, latent, previous)
         del previous
-        positive = add_guides(config, chunk, placements, positive, latent)
         negative = ConditioningZeroOut().zero_out(positive)[0]
     seed = (config.seed + chunk.index) % (1 << 64)
     with diagnostics.stage("sampling and draft preview", chunk):

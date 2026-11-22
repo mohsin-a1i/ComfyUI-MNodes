@@ -3,7 +3,7 @@
 import av
 
 from .cache import get_cache
-from .downloads import inspect_url
+from .downloads import inspect_url, stream_input
 from .ffmpeg import geometry_filters, run_ffmpeg
 from .geometry import geometry
 from .paths import resolve_media
@@ -22,19 +22,20 @@ def inspect_source(source, cookies_file=""):
                 "width": stream.width, "height": stream.height, "has_audio": bool(container.streams.audio)}
 
 
-def _boundary_frame(info, identity, start, end, size, fps, end_frame, cancelled):
+def _boundary_frame(info, identity, start, end, size, fps, end_frame, cookies_file, cancelled):
     remote = info["path"].startswith(("http://", "https://"))
     def write(target, workspace):
         # Decode only a short tail for the last frame. Preserve the trim-relative FPS phase.
         seek = max(start, end - max(1, 2 / info["fps"])) if end_frame else start
         filters = [f"setpts=PTS+({seek-start})/TB", *geometry_filters(size), *([f"fps={fps}"] if fps is not None else [])]
         args = ["-threads", "2", "-filter_threads", "1", "-ss", str(seek), "-t", str(end-seek),
-                "-i", info["path"], "-map", "0:v:0", "-an", "-vf", ",".join(filters), "-fps_mode", "passthrough"]
+                *stream_input(info["path"], info.get("headers"), cookies_file), "-i", info["path"], "-map", "0:v:0", "-an",
+                "-vf", ",".join(filters), "-fps_mode", "passthrough"]
         # Updating one pending PNG keeps memory bounded even for variable-rate sources.
         args += ["-update", "1"] if end_frame else ["-frames:v", "1"]
         run_ffmpeg([*args, target], cancelled=cancelled)
     return get_cache().build("video-frame", ".png", write,
-        sources=[] if remote else [resolve_media(info["path"])],
+        sources=([resolve_media(cookies_file)] if cookies_file else []) + ([] if remote else [resolve_media(info["path"])]),
         settings={"source": identity if remote else None, "start": float(start), "end": float(end),
                   "geometry": size, "fps": fps, "boundary": "last" if end_frame else "first"})
 
@@ -74,7 +75,7 @@ def output_frame_file(source, start, end, crop, megapixels=0, format="none", end
         raise ValueError("The end time must be after the start time.")
     size = geometry(info["width"], info["height"], crop, megapixels, format, video=True)
     fps = 24 if format == "minimax" and info["fps"] != 24 else None
-    return _boundary_frame(info, str(source), start, end, size, fps, end_frame, cancelled)
+    return _boundary_frame(info, str(source), start, end, size, fps, end_frame, cookies_file, cancelled)
 
 
 def video_details(path):

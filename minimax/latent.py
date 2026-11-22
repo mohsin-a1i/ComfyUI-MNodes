@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from comfy.nested_tensor import NestedTensor
 from comfy.ldm.minimax.model import FRAME_PER_TOKEN
 from comfy_extras import nodes_minimax_h3 as h3
+from node_helpers import conditioning_set_values
 
 from ..media.windows import fit_audio, read_audio_window, read_image, read_mask_window, read_video_window
 from .timeline import FPS, intersection
@@ -144,7 +145,12 @@ def compose_audio(config, chunk, placements, audio):
     return encoded.to(audio), F.max_pool1d(mask, hop, hop)[:, :, None].to(audio.device)
 
 
-def add_guides(config, chunk, placements, positive, latent):
+def add_guides(config, chunk, placements, positive, latent, previous=None):
+    if previous is not None:
+        # Give H3 a time-aligned guide to the previous chunk's generated frames.
+        keyframes = [{"resolved_frame_index": 0, "latent": previous},
+                     *positive[0][1].get("minimax_keyframes", [])]
+        positive = conditioning_set_values(positive, {"minimax_keyframes": keyframes})
     for placement in placements.items:
         if not placement.is_guide:
             continue

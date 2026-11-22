@@ -40,19 +40,24 @@ class MNodesLoadVideo(io.ComfyNode):
     @classmethod
     @loader_files
     def execute(cls, source, trim_start, trim_end, crop_x, crop_y, crop_width, crop_height, cookies_file="", megapixels=0, format="none"):
-        frame_source, frame_start, frame_end = source, trim_start, trim_end
-        if str(source).lower().startswith(("https://", "http://")):
+        remote = str(source).lower().startswith(("https://", "http://"))
+        original_source = str(source)
+        if remote:
             source = download_video(source, trim_start, trim_end, cookies_file)
             trim_start, trim_end = 0, None
         else:
             source = video_source(source, 24)
-            frame_source = source
-        original_source = str(frame_source)
+            original_source = str(source)
         path = prepare_video(source, trim_start, trim_end, (crop_x, crop_y, crop_width, crop_height), megapixels, format)
         frame_count, width, height, has_audio = video_details(path)
         crop = (crop_x, crop_y, crop_width, crop_height)
-        first = output_frame_file(frame_source, frame_start, frame_end, crop, megapixels, format, cookies_file=cookies_file)
-        last = output_frame_file(frame_source, frame_start, frame_end, crop, megapixels, format, True, cookies_file)
+        if remote:
+            # The processed clip is already local and contains the exact output frames.
+            first = output_frame_file(path, 0, None, (0, 0, 1, 1))
+            last = output_frame_file(path, 0, None, (0, 0, 1, 1), end_frame=True)
+        else:
+            first = output_frame_file(source, trim_start, trim_end, crop, megapixels, format)
+            last = output_frame_file(source, trim_start, trim_end, crop, megapixels, format, end_frame=True)
         audio = media_ref("audio", path) if has_audio else None
         preview = {"mn_source": [original_source]}
         return io.NodeOutput(InputImpl.VideoFromFile(str(path)), audio, media_ref("image", first), media_ref("image", last),

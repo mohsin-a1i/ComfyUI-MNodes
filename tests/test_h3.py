@@ -138,6 +138,21 @@ class H3Tests(MediaTestCase):
         self.assertEqual(float(following["noise_mask"].unbind()[0][:,:,:7].max()), 0)
         self.assertTrue(torch.all(following["noise_mask"].unbind()[1] == 1))
 
+    def test_generated_overlap_is_also_a_time_aligned_guide(self):
+        first, following, _ = chunks(Timeline(412, 158, 22))
+        latent = native._empty_av_latent(64, 32, first.end)[0]
+        tail = torch.rand(1, 24, native.video_latent_t(22), 2, 4)
+        existing = {"resolved_frame_index": 30, "latent": torch.zeros_like(tail)}
+        positive = [[torch.zeros(1), {"minimax_keyframes": [existing]}]]
+        config, placements = self.config(), Placements()
+        self.assertIs(add_guides(config, first, placements, positive, latent), positive)
+        guided = add_guides(config, following, placements, positive, latent, tail)
+        prefix, retained = guided[0][1]["minimax_keyframes"]
+        self.assertEqual(prefix["resolved_frame_index"], 0)
+        self.assertIs(prefix["latent"], tail)
+        self.assertIs(retained, existing)
+        self.assertEqual(positive[0][1]["minimax_keyframes"], [existing])
+
     def test_final_padding_keeps_spatial_mask_at_24_and_122_frames(self):
         for count in (24, 122):
             with self.subTest(frame_count=count):

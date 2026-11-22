@@ -39,6 +39,6 @@ Success, failure, and Stop do not delete working files. Generation data is never
 
 A cache key includes operation, output type, source fingerprints, and effective settings or tensor content. Identical tensor inputs share one ingestion result. Equivalent crops share their processed file. Unchanged browser-compatible media uses its original file. Lookup validates the result and its sources before reuse.
 
-Video boundary frames use FFmpeg with the output crop, resize, and FPS filters. Preview extraction does not prepare a full video or download a URL section. Load Video reuses matching PNGs. Main crop previews show originals. Waveforms are calculated on demand without another cache file. H3 reference windows and outpainting do not create additional media cache files.
+Video boundary frames use FFmpeg with the output crop, resize, and FPS filters. The thumbnail route reads from the source rendition directly, and remote workflow runs extract their frame outputs from the processed local clip. Load Video reuses matching PNGs. Remote video playback streams in the browser. Waveforms are calculated on demand without another cache file. H3 reference windows and outpainting do not create additional media cache files.
 
 Locks serialize writers and protect active work during cleanup. Reading an existing file does not require its writer lock; producing a preview does. Publication atomically replaces a pending result. All remaining work files wait for the next workflow-start sweep.

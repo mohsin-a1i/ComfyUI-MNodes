@@ -8,6 +8,16 @@ import { getResizeGeometry, normalizeResizeWidgets } from "./shared/resize.js";
 import { fitPreview, previewHeight } from "./shared/preview_layout.js";
 import { timestamp, timestampInput, videoTrim, playbackPosition } from "./shared/video_timing.js";
 
+function previewLevel(levels, cap) {
+    const known = levels.map((level, index) => ({index, height: level.height, bitrate: level.bitrate}))
+        .filter(level => level.height > 0);
+    const withinCap = known.filter(level => level.height <= cap);
+    if (withinCap.length) return withinCap.sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)[0].index;
+    if (known.length) return known.sort((a, b) => a.height - b.height || a.bitrate - b.bitrate)[0].index;
+    // Some manifests omit resolution. Prefer the lowest bitrate in that case.
+    return levels.reduce((best, level, index) => level.bitrate < levels[best].bitrate ? index : best, 0);
+}
+
 app.registerExtension({
     name: "MNodes.Video",
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -43,7 +53,7 @@ app.registerExtension({
                 updateCropLabel();
             }
             function updateCropLabel() {
-                const sourceWidth = player.videoWidth || info?.width, sourceHeight = player.videoHeight || info?.height;
+                const sourceWidth = info?.width || player.videoWidth, sourceHeight = info?.height || player.videoHeight;
                 if (!sourceWidth || !sourceHeight) return selection.setLabel("");
                 const current = ++geometryRevision;
                 clearTimeout(geometryTimer);
@@ -72,6 +82,7 @@ app.registerExtension({
                 player.src = api.apiURL("/mnodes/media/video?file=" + encodeURIComponent(value));
             }
             let info, trim, revision = 0, timer, geometryRevision = 0, geometryTimer, requestedSource, configuring = false;
+            let hls, hlsStarted;
             const pendingFrames = new Set();
             const startWidget = widgets.trim_start, endWidget = widgets.trim_end;
             for (const widget of [startWidget, endWidget]) timestampInput(widget);
@@ -134,7 +145,10 @@ app.registerExtension({
                 color: "var(--input-text, #ddd)", lineHeight: "22px", whiteSpace: "pre", display: "none"});
             const playback = document.createElement("div");
             Object.assign(playback.style, {width: "100%", paddingBottom: "4px"});
-            playback.append(controls, readout);
+            const previewStatus = document.createElement("div");
+            previewStatus.setAttribute("role", "status");
+            Object.assign(previewStatus.style, {fontSize: "12px", textAlign: "center"});
+            playback.append(controls, readout, previewStatus);
             function trimChanged(edge, immediate = false, indices = [edge === "start" ? 0 : 1]) {
                 player.pause();
                 if (player.readyState && trim) player.currentTime = edge === "start" ? trim.start : trim.lastTime;
@@ -176,18 +190,28 @@ app.registerExtension({
             player.onloadeddata = () => { player.style.display = "block"; fit(); };
             player.ontimeupdate = () => { if (info && player.currentTime >= end()) player.pause(); sync(); };
             player.onseeked = sync;
-            player.onloadedmetadata = () => { if (trim) player.currentTime = trim.start; fit(); sync(); };
+            player.onloadedmetadata = () => {
+                if (!info && hlsStarted && Number.isFinite(player.duration) && player.duration > 0) {
+                    const frameRate = hls?.levels[hls.currentLevel]?.frameRate;
+                    applySourceInfo({duration: player.duration, width: player.videoWidth, height: player.videoHeight,
+                        fps: frameRate || 30, browserOnly: true}, resetBrowserTrim);
+                }
+                if (trim) player.currentTime = trim.start;
+                previewStatus.textContent = info?.browserOnly ? "Preview only. ComfyUI could not inspect this stream." : "";
+                fit(); sync();
+            };
             const observer = new ResizeObserver(fit);
             observer.observe(screen);
             const height = () => info?.width && info?.height ? previewHeight(node.size[0], info.width, info.height) : 220;
             node.addDOMWidget("crop_preview", "video-preview", screen, {serialize: false, getMinHeight: height, getMaxHeight: height});
-            node.addDOMWidget("playback", "video-controls", playback, {serialize: false, getMinHeight: () => 84, getMaxHeight: () => 84});
+            const playbackHeight = () => previewStatus.textContent ? 104 : 84;
+            node.addDOMWidget("playback", "video-controls", playback, {serialize: false, getMinHeight: playbackHeight, getMaxHeight: playbackHeight});
             const updateFrames = addFramePreviews(this);
             function params() {
                 return new URLSearchParams({source: String(requestedSource || ""), cookies: String(widgets.cookies_file?.value || "")});
             }
             function loadFrames(indices = [0, 1]) {
-                if (!info) return updateFrames([]);
+                if (!info || info.browserOnly) return updateFrames([]);
                 const query = params();
                 query.set("preview_id", `${api.clientId || ""}:${node.id}`);
                 for (const name of ["trim_start", "trim_end", ...CROP_FIELDS, "megapixels", "format"]) {
@@ -209,8 +233,95 @@ app.registerExtension({
                     loadFrames(indices);
                 }, delay);
             }
+            function destroyHls() {
+                hls?.destroy();
+                hls = undefined;
+            }
+            let resetBrowserTrim = false;
+            let sourceInspectionFailed = false;
+            function reportPreviewError(message) {
+                previewStatus.textContent = message;
+                sync();
+                node.setSize([node.size[0], Math.max(node.size[1], node.computeSize()[1])]);
+                node.setDirtyCanvas(true, true);
+            }
+            async function streamHls(current, url) {
+                if (hlsStarted || !url) return;
+                hlsStarted = true;
+                try {
+                    const { default: Hls } = await import(api.apiURL("/mnodes/media/hls.js"));
+                    if (current !== revision) return;
+                    if (Hls.isSupported()) {
+                        hls = new Hls({autoStartLoad: false, maxBufferLength: 15, backBufferLength: 15});
+                        hls.once(Hls.Events.MANIFEST_PARSED, (_event, {levels}) => {
+                            if (current !== revision || !levels.length) return;
+                            const cap = info?.preview_max_height ?? 720;
+                            const rendition = levels.findIndex(level => level.url === info?.hls_rendition);
+                            const level = rendition >= 0 ? rendition : previewLevel(levels, cap);
+                            hls.startLevel = level;
+                            hls.loadLevel = level;
+                            hls.startLoad();
+                        });
+                        hls.on(Hls.Events.ERROR, (_event, details) => {
+                            if (!details.fatal || current !== revision) return;
+                            console.warn("HLS preview failed:", details.details, details.response?.code);
+                            destroyHls();
+                            reportPreviewError(sourceInspectionFailed
+                                ? "The video host denied access; browser playback also failed."
+                                : "The browser could not load the HLS stream.");
+                        });
+                        hls.loadSource(url);
+                        hls.attachMedia(player);
+                    } else if (player.canPlayType("application/vnd.apple.mpegurl")) {
+                        player.src = url;
+                    } else {
+                        reportPreviewError("HLS playback is unavailable in this browser.");
+                    }
+                } catch (error) {
+                    if (current === revision) {
+                        console.warn("HLS preview:", error);
+                        reportPreviewError("Could not start the HLS player.");
+                    }
+                }
+            }
+            player.addEventListener("error", () => {
+                if (info?.playback && info.hls && player.src === info.playback && !hlsStarted) {
+                    streamHls(revision, info.hls);
+                } else if (player.getAttribute("src") && !hls) {
+                    reportPreviewError(sourceInspectionFailed
+                        ? "The video host denied access; browser playback also failed."
+                        : "The browser could not play this video.");
+                }
+            });
+            function applySourceInfo(data, resetTrim) {
+                info = data;
+                const minimum = node.computeSize();
+                node.setSize([node.size[0], Math.max(node.size[1], minimum[1])]);
+                const duration = Number(data.duration);
+                if (Number.isFinite(duration) && duration > 0) {
+                    const previousStart = Number(startWidget.value), previousEnd = Number(endWidget.value);
+                    if (resetTrim || (previousStart > duration && previousEnd > duration)) {
+                        startWidget.value = 0;
+                        endWidget.value = duration;
+                    } else {
+                        startWidget.value = Math.max(0, Math.min(duration, Number.isFinite(previousStart) ? previousStart : 0));
+                        endWidget.value = Math.max(0, Math.min(duration, Number.isFinite(previousEnd) ? previousEnd : duration));
+                    }
+                    constrainTrim();
+                    if (startWidget.value !== previousStart || endWidget.value !== previousEnd) {
+                        node.graph?.change();
+                        node.setDirtyCanvas(true, true);
+                    }
+                }
+                fit();
+            }
             async function identify(value, resetTrim = false) {
                 const current = ++revision;
+                destroyHls();
+                hlsStarted = false;
+                resetBrowserTrim = resetTrim;
+                sourceInspectionFailed = false;
+                previewStatus.textContent = "";
                 clearTimeout(timer); pendingFrames.clear();
                 geometryRevision++; clearTimeout(geometryTimer);
                 requestedSource = value;
@@ -223,30 +334,22 @@ app.registerExtension({
                     const data = await response.json();
                     if (!response.ok) throw new Error(data.error || "Could not inspect video.");
                     if (current !== revision) return;
-                    info = data;
-                    const minimum = node.computeSize();
-                    node.setSize([node.size[0], Math.max(node.size[1], minimum[1])]);
-                    const duration = Number(data.duration);
-                    if (Number.isFinite(duration) && duration > 0) {
-                        const previousStart = Number(startWidget.value), previousEnd = Number(endWidget.value);
-                        if (resetTrim || (previousStart > duration && previousEnd > duration)) {
-                            startWidget.value = 0;
-                            endWidget.value = duration;
-                        } else {
-                            startWidget.value = Math.max(0, Math.min(duration, Number.isFinite(previousStart) ? previousStart : 0));
-                            endWidget.value = Math.max(0, Math.min(duration, Number.isFinite(previousEnd) ? previousEnd : duration));
-                        }
-                        constrainTrim();
-                        if (startWidget.value !== previousStart || endWidget.value !== previousEnd) {
-                            node.graph?.change();
-                            node.setDirtyCanvas(true, true);
-                        }
-                    }
-                    fit();
+                    applySourceInfo(data, resetTrim);
                     if (data.playback) player.src = data.playback;
+                    else if (data.hls) streamHls(current, data.hls);
+                    else if (/^https?:\/\//i.test(value)) reportPreviewError("No browser-playable stream was found.");
                     if (trim && player.readyState) player.currentTime = trim.start;
                     sync(); loadFrames();
-                } catch (error) { if (current === revision) console.warn("Video source:", error); }
+                } catch (error) {
+                    if (current !== revision) return;
+                    console.warn("Video source:", error);
+                    sourceInspectionFailed = /\b(?:401|403)\b/.test(error.message);
+                    if (/^https?:\/\/[^?#]+\.m3u8(?:[?#]|$)/i.test(value)) {
+                        streamHls(current, value);
+                    } else {
+                        reportPreviewError(sourceInspectionFailed ? "The video host denied access." : "Could not inspect the video source.");
+                    }
+                }
             }
             const callback = source.callback;
             source.callback = function (value) {
@@ -297,6 +400,7 @@ app.registerExtension({
             const onRemoved = node.onRemoved;
             node.onRemoved = function () {
                 revision++; geometryRevision++;
+                destroyHls();
                 clearTimeout(timer); clearTimeout(geometryTimer); updateFrames([]);
                 observer.disconnect(); closeAutocomplete(); closeCookieAutocomplete();
                 player.pause(); player.removeAttribute("src"); player.load();

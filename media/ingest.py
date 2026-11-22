@@ -6,11 +6,11 @@ import os
 import shutil
 import subprocess
 
-import imageio_ffmpeg
 import torch
 from comfy_api.latest._input_impl.video_types import VideoFromComponents, VideoFromFile, VideoFromList
 
 from .cache import file_digest, get_cache, reusable_files
+from .ffmpeg import bundled_ffmpeg
 from .image import image_source
 from .paths import resolve_media
 from .types import MediaRef
@@ -31,7 +31,7 @@ def _encode(operation, key, suffix, args, blocks):
     def write(target, workspace):
         # A disk-backed error stream cannot fill a pipe and deadlock an encoder.
         with (workspace / "ffmpeg.log").open("w+b") as errors:
-            process = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
+            process = subprocess.Popen([bundled_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
                                         *args, str(target)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
             try:
                 with process.stdin:
