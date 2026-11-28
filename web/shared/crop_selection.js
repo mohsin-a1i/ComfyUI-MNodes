@@ -29,7 +29,7 @@ export function createCropEditor(surface, widgets, changed) {
     return {sync, reset() { store([0, 0, 1, 1]); sync(); }, setLabel: selection.setLabel};
 }
 
-export function moveCrop(original, mode, dx, dy) {
+function moveCrop(original, mode, dx, dy) {
     let [l, t, r, b] = original;
     if (mode === 'move') {
         dx = Math.max(-l, Math.min(1 - r, dx));
@@ -43,7 +43,7 @@ export function moveCrop(original, mode, dx, dy) {
     return [l, t, r, b];
 }
 
-export function cropSelection(surface, changed) {
+function cropSelection(surface, changed) {
     const box = document.createElement('div');
     Object.assign(box.style, { position: 'absolute', zIndex: '2', boxSizing: 'border-box', border: '1px dashed #fff', boxShadow: '0 0 0 2000px #0006', cursor: 'move', touchAction: 'none' });
     box.title = 'Drag corners or edges to crop; drag the center to move.';

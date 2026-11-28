@@ -15,21 +15,27 @@ Requires a current ComfyUI with the V3 node API and native MiniMax H3 nodes. The
 | Node | Purpose | Outputs |
 | --- | --- | --- |
 | MNodes Load Video | Load a local video, URL, native VIDEO, or IMAGE batch; trim, crop, and format | VIDEO, MN_AUDIO, first/last MN_IMAGE, frame_count, width, height |
-| MNodes Load Audio | Load audio or a video's audio track and trim it | MN_AUDIO, duration |
 | MNodes Load Image | Load or paste/upload an image; crop and format | MN_IMAGE, width, height |
 | H3 Place Video | Put video on the generation timeline | H3_PLACEMENTS |
-| H3 Place Image | Put one image on the timeline | H3_PLACEMENTS |
+| H3 Place Image | Place an image or the first frame of a file-backed video selection | H3_PLACEMENTS |
 | H3 Place Audio | Put audio on the timeline | H3_PLACEMENTS |
 | H3 Place Video for Outpainting | Encode the source separately and add editable latent borders | H3_PLACEMENTS, width, height |
-| H3 Draft Chunk Start | Plan the draft and read the current reference windows | Chunk state, dimensions, length, IMAGE and AUDIO reference slots |
-| H3 Refinement Chunk Start | Read the current window from a draft video and set the upscale canvas | Chunk state, dimensions, length, draft frames as IMAGE |
-| H3 Chunk Latent | Apply placements and overlap, or prepare the IC upscale input | CONDITIONING, LATENT, MODEL with live preview hook |
-| H3 Chunk End | Save decoded chunks, preview playback, and assemble the movie | VIDEO |
+| H3 Chunk Start | Open the draft or refinement loop | `previous_chunk`, `start_frame` |
+| MNodes Trim Video | Select a range from a local file-backed video | File-backed VIDEO clip |
+| H3 Chunk Window | Set the source range and split connected references | Length and connected IMAGE/AUDIO references |
+| H3 Apply Placements | Apply a placement chain to the current chunk | CONDITIONING and LATENT |
+| H3 Chunk Latent | Prepare the IC upscale input and protect audio during sampling | LATENT, MODEL |
+| H3 Write Chunk Video | Save one decoded chunk for trimming and reuse in the loop | File-backed VIDEO |
+| H3 TinyVAE Preview | Enable CPU TinyVAE playback during sampling | CONDITIONING |
+| H3 Preview Video | Play TinyVAE drafts and completed clips as they arrive | Incoming VIDEO |
+| H3 Chunk End | Stitch one clip per iteration and make it available as `previous_chunk` | Assembled VIDEO |
 | H3 HyperFlow Model Patch | Apply the Open-H3 IC adapters and schedule | MODEL, SIGMAS |
 
 Use `input/...` or `output/...` filenames in source fields. Image uploads go to `input/image`. Source and cookie fields offer autocomplete. Load Video also accepts HTTP(S) URLs and an optional Netscape cookie file.
 
-Remote previews use direct browser playback or [HLS.js](https://github.com/video-dev/hls.js). MNodes prefers the highest rendition up to 720p, or the smallest available above 720p. HLS hosts must allow browser requests for the playlist and its segments. Playback writes no video file. First and last frames use the highest source resolution with the requested crop, size, and format. FFmpeg downloads direct HLS playlists with audio, and yt-dlp handles other remote downloads.
+Remote previews use direct browser playback or [HLS.js](https://github.com/video-dev/hls.js). MNodes prefers renditions with audio, then the highest resolution up to 720p or the smallest available above it. Direct previews can play separate video and audio tracks in sync. HLS hosts must allow browser requests for the playlist and its segments. Playback writes no video file.
+
+Load Video shows native `video_source` and `audio_source` dropdowns when it finds multiple choices for that media type. The choices control the workflow outputs. First and last frame previews use the selected video with the requested crop, size, and format. The main playback preview keeps its own priority.
 
 Image/video `megapixels` targets final pixel count in millions; 0 preserves the selected crop's scale. `format` offers `none`, `minimax`, and `qwen image 2.1`. The model formats align dimensions to multiples of 32; MiniMax video also uses 24 FPS. The main preview shows the original aspect ratio, with a crop overlay and final output resolution. First/last thumbnails show processed output frames.
 
@@ -45,15 +51,30 @@ Placement modes:
 
 An optional image/video mask overrides mode: white regenerates, black protects. A single mask frame broadcasts. Temporal masks must cover the placed media. Protected images must start at frame 1, 18, 35, and so on. Video placements do not place audio; use H3 Place Audio separately.
 
-Placements center-crop source dimensions down to multiples of 32. Outpainting padding must also be multiples of 32. Connect its width/height outputs to H3 Draft Chunk Start so the source latent fits without resizing.
+Placements center-crop source dimensions down to multiples of 32. Outpainting padding must also be multiples of 32. Connect the outpainting node's width and height to MiniMax H3 Reference to Video so the source latent fits without resizing.
 
 ## Generation
 
-In `video-minimax`, native model and LoRA loaders feed the draft. **H3 Draft Chunk Start** reads only the current reference windows and passes them to **MiniMax H3 Reference to Video**. **H3 Chunk Latent** applies optional placements, restores the previous overlap, and enables the TinyVAE preview. Native **SamplerCustom**, **VAE Decode**, and **VAE Decode Audio** process the chunk. **H3 Chunk End** shows the preview, retains a file-backed segment, and repeats the visible graph for the next chunk.
+**Draft workflow** (`video-minimax`). Set width and height directly on MiniMax H3 Reference to Video. Native model and LoRA loaders feed Ref2VA, SamplerCustom, and the VAE decoders. H3 Chunk End returns the assembled 24 FPS video to native Save Video.
 
-The native **If/Else Switch** defaults to the draft. Turn it on to process the draft through the second chunk loop, which uses native **MiniMax H3 Latent Upscale With Model** and **SamplerCustom** with the **H3 HyperFlow Model Patch**. Set the refinement size, chunk length, and overlap on **H3 Refinement Chunk Start**. It gets the frame count and aspect ratio from the draft. The workflow uses a 1920-pixel longest side, 39-frame chunks, and HyperFlow `up3`. It copies the draft's audio into the refined result. Native **Save Video** writes the selected result.
 
-H3 runs at 24 FPS. Chunk and overlap lengths use `5 + 17k` frames, with overlap smaller than the chunk. For a 12-second movie, use 288 frames; the defaults are 124-frame chunks and 22-frame overlaps. Only the new portion of each chunk is saved. The previous video overlap is protected in the next chunk. Short references stop when their media ends.
+**Trim a video reference.** Frame 1 is the first frame and -1 is the last, using the source's frame rate. The `clip` output carries a window into the original file. The window includes audio when present.
+
+**Split references.** Connect loader outputs to H3 Chunk Window. It splits external video and audio at the current timeline positions and repeats still images. Its connected reference outputs feed native Ref2VA. To reference interim footage, select a range of `previous_chunk` with MNodes Trim Video and connect it to Chunk Window. References wired from inside the loop use the selected clip from its first frame. Image slots use the first selected frame.
+
+**Apply timeline placements.** Chain the Place nodes into **H3 Apply Placements** after native Ref2VA. Their inputs can come from loaders or an interim video selection. Placement starts are 1-based on the entire movie. Each iteration reads the portion that intersects its window.
+
+**Refinement workflow** (`video-minimax-refinement`). Select the saved draft in **MNodes Load Video**. Its frame count drives H3 Chunk Start and its audio feeds H3 Write Chunk Video. Set the target dimensions on native **MiniMax H3 Latent Upscale With Model**.
+
+**Live preview.** Both workflows route the sampler's positive conditioning through **H3 TinyVAE Preview**. It sends in-progress video to **H3 Preview Video** using `models/vae_approx/taeh3.safetensors`. Bypass the TinyVAE node to show completed clips only.
+
+**Video outpainting.** The saved draft uses Load Video's MiniMax format to match H3's 24 FPS timeline. The loader sets the total frame count, H3 Place Video for Outpainting supplies the padded dimensions, and H3 Chunk Window sets each sampling length. The saved outpainting setup uses contiguous chunks.
+
+For a prompt-based draft, bypass H3 Place Video for Outpainting and disconnect its width and height links and Load Video's frame count link. Set those values on MiniMax H3 Reference to Video and H3 Chunk Start. Image conditioning, image placement, and the LoRA loaders can be enabled individually.
+
+**Optional overlap.** Right-click the **Chunk overlap** group and choose **Set Group Nodes to Always** to use the previous chunk's last 22 frames as both a **Guide** and a **Protect** placement. Choose **Bypass Group Nodes** to render contiguous chunks. **Overlap start frame (from end)** controls the tail selection and the repeated prefix trimmed before stitching. With a 22-frame overlap, use a chunk size of at least 56.
+
+H3 uses 24 FPS and generation lengths of `5 + 17k` frames. For a 12-second timeline, use 288 frames. Short video reference windows repeat their last frame when the model grid requires padding. Later chunks omit references whose media has ended.
 
 RAM use is bounded by the current generation chunk, including its VAE encode/decode. Native upstream operations that materialize an entire video batch still require RAM for that batch. MNodes spools such inputs to disk and releases consumed producer caches before sampling, while retaining inputs needed by other consumers.
 

@@ -9,7 +9,7 @@ const clock = value => `${Math.floor(value / 60)}:${String(Math.floor(value % 60
 app.registerExtension({
     name: "MNodes.H3Preview",
     beforeRegisterNodeDef(type, data) {
-        if (!["MNodesH3ChunkedRef2VA", "MNodesH3ChunkEnd"].includes(data.name)) return;
+        if (data.name !== "MNodesH3Preview") return;
         const created = type.prototype.onNodeCreated;
         type.prototype.onNodeCreated = function () {
             created?.apply(this, arguments);
@@ -30,25 +30,37 @@ app.registerExtension({
             const label = document.createElement("div");
             label.style.cssText = "font-size:12px;padding:0 4px";
             panel.append(player, controls, label);
-            let clips = [], index = 0, run, revision = -1, playing = false, pendingSeek = null, stopped = false;
+            let clips = [], index = 0, run, revision = -1, pendingSeek = null;
+            let playing = false, waiting = false, finished = false, stopped = false;
             const total = () => clips.reduce((sum, clip) => sum + clip.duration, 0);
             const offset = () => clips.slice(0, index).reduce((sum, clip) => sum + clip.duration, 0);
-            const position = () => offset() + (pendingSeek ?? player.currentTime ?? 0);
+            const position = () => offset() + (waiting ? clips[index].duration : pendingSeek ?? player.currentTime);
             function sync() {
                 slider.update(position(), total(), {seekable: clips.length > 0});
                 play.disabled = sound.disabled = !clips.length;
                 setMediaIcon(play, playing ? "pause" : "play", playing ? "Pause" : "Play");
                 setMediaIcon(sound, player.muted ? "muted" : "volume", player.muted ? "Unmute" : "Mute");
                 const clip = clips[index];
-                label.textContent = clip ? `${clock(position())} / ${clock(total())} · ${clip.rough
-                    ? `TinyVAE draft · step ${clip.step}/${clip.steps}` : "Completed footage"}`
-                    : stopped ? "Generation stopped" : "";
+                const status = waiting ? "Waiting for the next chunk" : stopped ? "Generation stopped"
+                    : clip?.rough ? `TinyVAE draft · step ${clip.step}/${clip.steps}` : "Completed footage";
+                label.textContent = clip ? `${clock(position())} / ${clock(total())} · ${status}`
+                    : stopped ? status : "";
             }
-            function startPlayback() { player.play().catch(() => { playing = false; sync(); }); }
+            function startPlayback() {
+                player.play().catch(error => {
+                    if (error.name === "AbortError") return;
+                    playing = false;
+                    sync();
+                });
+            }
             function seek(absolute) {
                 if (!clips.length) return;
                 let local = Math.max(0, absolute), next = 0;
                 while (next + 1 < clips.length && local >= clips[next].duration) local -= clips[next++].duration;
+                showClip(next, local);
+            }
+            function showClip(next, local = 0) {
+                waiting = false;
                 index = next;
                 pendingSeek = Math.min(local, Math.max(0, clips[index].duration - 1 / 24));
                 const source = url(clips[index]);
@@ -69,19 +81,29 @@ app.registerExtension({
             });
             player.addEventListener("timeupdate", sync);
             player.addEventListener("ended", () => {
-                if (index + 1 < clips.length) seek(offset() + clips[index].duration);
-                else { playing = false; sync(); }
+                if (index + 1 < clips.length) showClip(index + 1);
+                else {
+                    waiting = playing && !finished;
+                    if (finished) playing = false;
+                    sync();
+                }
             });
             play.onclick = () => {
                 if (!clips.length) return;
                 playing = !playing;
-                if (playing) { if (player.ended) seek(0); startPlayback(); }
-                else player.pause();
+                if (playing) {
+                    if (player.ended && finished) seek(0);
+                    else if (player.ended) waiting = true;
+                    else startPlayback();
+                } else {
+                    waiting = false;
+                    player.pause();
+                }
                 sync();
             };
             sound.onclick = () => { player.muted = !player.muted; sync(); };
             function clear() {
-                playing = false; pendingSeek = null; index = 0;
+                playing = waiting = false; pendingSeek = null; index = 0;
                 player.pause(); player.removeAttribute("src"); player.load(); player.style.display = "none";
             }
             function update(state) {
@@ -89,16 +111,24 @@ app.registerExtension({
                 if (state.run !== run) { clear(); clips = []; revision = -1; run = state.run; }
                 if (state.revision <= revision) return;
                 revision = state.revision;
-                const cursor = position(), source = player.getAttribute("src");
+                const cursor = position(), source = player.getAttribute("src"), previous = clips[index];
+                const previousOffset = offset();
                 const first = !clips.length && state.clips.length;
                 clips = state.clips;
+                finished = state.finished;
                 stopped = state.stopped;
                 const current = clips.findIndex(clip => url(clip) === source);
                 if (!clips.length) clear();
-                else if (current >= 0) { index = current; }
+                else if (current >= 0) {
+                    index = current;
+                    if (waiting && index + 1 < clips.length) showClip(index + 1);
+                    else if (waiting && finished) playing = waiting = false;
+                }
                 else {
                     if (first) playing = true;
-                    seek(Math.min(cursor, Math.max(0, total() - 1 / 24)));
+                    const resumeAt = waiting && previous?.rough && !finished ? previousOffset : cursor;
+                    if (waiting && finished) playing = false;
+                    seek(Math.min(resumeAt, Math.max(0, total() - 1 / 24)));
                 }
                 sync();
             }
@@ -115,11 +145,6 @@ app.registerExtension({
                         if (!removedNode && state && run === previousRun && revision === previousRevision) update(state);
                     })
                     .catch(error => console.warn("H3 preview:", error));
-            };
-            const executed = node.onExecuted;
-            node.onExecuted = function (message) {
-                executed?.apply(this, arguments);
-                if (message?.h3_preview?.[0]) update(message.h3_preview[0]);
             };
             const removed = node.onRemoved;
             node.onRemoved = function () {

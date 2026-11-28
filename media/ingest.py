@@ -1,7 +1,6 @@
 """Spool incoming tensors and native video objects to the shared disk cache."""
 
 import hashlib
-import math
 import os
 import shutil
 import subprocess
@@ -13,7 +12,7 @@ from .cache import file_digest, get_cache, reusable_files
 from .ffmpeg import bundled_ffmpeg
 from .image import image_source
 from .paths import resolve_media
-from .types import MediaRef
+from .types import FrameRef, MediaRef
 
 
 def _digest(tensor, metadata):
@@ -27,7 +26,7 @@ def _digest(tensor, metadata):
     return digest.hexdigest()
 
 
-def _encode(operation, key, suffix, args, blocks):
+def _encode(operation, key, suffix, args, blocks, workspace=None, target=None):
     def write(target, workspace):
         # A disk-backed error stream cannot fill a pipe and deadlock an encoder.
         with (workspace / "ffmpeg.log").open("w+b") as errors:
@@ -44,21 +43,24 @@ def _encode(operation, key, suffix, args, blocks):
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+    if target is not None:
+        write(target, workspace)
+        return target
     return get_cache().build(operation, suffix, write, content=key)
 
 
-def ingest_audio(audio):
+def ingest_audio(audio, *, workspace=None, target=None):
     waveform, rate = audio["waveform"], int(audio["sample_rate"])
     if waveform.ndim != 3 or waveform.shape[0] != 1 or not waveform.shape[1] or not waveform.shape[2] or rate <= 0:
         raise ValueError("Audio must have shape [1, channels, samples] and a positive sample rate.")
     channels = waveform.shape[1]
-    key = _digest(waveform, rate)
+    key = _digest(waveform, rate) if target is None else None
     def blocks():
         for start in range(0, waveform.shape[-1], 65536):
             piece = waveform[0, :, start:start + 65536].detach().to(device="cpu", dtype=torch.float32)
             yield piece.T.contiguous().numpy().astype("<f4", copy=False).tobytes()
     return _encode("ingest-audio", key, ".wav", ["-f", "f32le", "-ar", str(rate), "-ac", str(channels),
-                   "-i", "pipe:0", "-c:a", "pcm_f32le", "-rf64", "auto"], blocks)
+                   "-i", "pipe:0", "-c:a", "pcm_f32le", "-rf64", "auto"], blocks, workspace, target)
 
 
 def ingest_video_stream(stream):
@@ -85,40 +87,43 @@ def ingest_video_object(video):
             lambda target, work: os.replace(temporary, target), content=file_digest(temporary))
 
 
-def ingest_video(images, fps):
+def ingest_video(images, fps, *, workspace=None, target=None):
     if images.ndim != 4 or images.shape[-1] != 3 or not len(images) or fps <= 0:
         raise ValueError("Video frames must have shape [frames, height, width, 3] and a positive fps.")
     height, width = images.shape[1:3]
-    key = _digest(images, float(fps))
+    key = _digest(images, float(fps)) if target is None else None
     def blocks():
         for image in images:
             frame = image.detach().to(device="cpu", dtype=torch.float32).clamp(0, 1)
             yield (frame.numpy() * 65535).round().astype("<u2").tobytes()
     return _encode("ingest-video-rgb16", key, ".mkv", ["-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{width}x{height}",
-                   "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "ffv1", "-pix_fmt", "gbrp16le"], blocks)
+                   "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "ffv1", "-pix_fmt", "gbrp16le"], blocks, workspace, target)
 
 
-def ingest_mask(mask):
+def ingest_mask(mask, *, workspace=None, target=None):
     if mask.ndim == 2:
         mask = mask.unsqueeze(0)
     if mask.ndim != 3 or not all(mask.shape):
         raise ValueError("A mask must have shape [frames, height, width].")
-    key = _digest(mask, "mask")
+    key = _digest(mask, "mask") if workspace is None else None
     def pixels(frame):
         return (frame.detach().cpu().float().clamp(0, 1).numpy() * 65535).round().astype("<u2")
     if len(mask) == 1:
         return _encode("ingest-mask", key, ".png", ["-f", "rawvideo", "-pix_fmt", "gray16le",
             "-s", f"{mask.shape[2]}x{mask.shape[1]}", "-i", "pipe:0", "-frames:v", "1",
-            "-c:v", "png", "-pix_fmt", "gray16be"], lambda: (pixels(mask[0]).tobytes(),))
+            "-c:v", "png", "-pix_fmt", "gray16be"], lambda: (pixels(mask[0]).tobytes(),),
+            workspace, target.with_suffix(".png") if target else None)
     return _encode("ingest-mask", key, ".mkv", ["-f", "rawvideo", "-pix_fmt", "gray16le",
         "-s", f"{mask.shape[2]}x{mask.shape[1]}", "-r", "24", "-i", "pipe:0", "-an",
-        "-c:v", "ffv1", "-pix_fmt", "gray16le"], lambda: (pixels(frame).tobytes() for frame in mask))
+        "-c:v", "ffv1", "-pix_fmt", "gray16le"], lambda: (pixels(frame).tobytes() for frame in mask), workspace, target)
 
 
-def file_backed(source, kind, requests=None):
+def file_backed(source, kind, requests=None, *, workspace=None, name=None):
     """Spill input tensors once; existing file-backed values keep their active window."""
     if source is None:
         return None
+    if isinstance(source, FrameRef):
+        return source
     if isinstance(source, MediaRef):
         resolve_media(source.path)
         return source
@@ -128,53 +133,40 @@ def file_backed(source, kind, requests=None):
         stream = source.get_stream_source()
         if isinstance(stream, (str, os.PathLike)):
             resolve_media(stream)
-            return source
+            return FrameRef(source, 0, 24) if kind == "image" else source
+    if kind == "image" and isinstance(source, VideoFromComponents):
+        source = source.get_components().images
+    if kind == "audio":
+        if isinstance(source, VideoFromComponents):
+            source = source.get_components().audio
+        elif isinstance(source, VideoFromList) and source.complete_audio is not None:
+            source = source.complete_audio
+        if source is None:
+            raise ValueError("The reference video has no audio stream.")
+
+    # Loop media belongs to the run workspace. External inputs use reusable content keys.
+    target = workspace / (name + ".mkv") if workspace is not None else None
     with reusable_files(requests or {}):
-        if kind == "image":
-            return image_source(source[:1] if isinstance(source, torch.Tensor) else source)
-        if kind == "mask" and isinstance(source, torch.Tensor):
-            return ingest_mask(source)
-        if kind == "audio":
-            return audio_source(source, 0, math.inf)[0]
-        if isinstance(source, VideoFromList):
-            return ingest_video_object(source)
-        if isinstance(source, torch.Tensor) and source.ndim == 4:
-            source = source[..., :3]
-        return video_source(source, 24)
-
-
-def audio_source(source, start, end):
-    """Normalize native AUDIO/VIDEO values while preserving their active trim window."""
-    if isinstance(source, MediaRef):
-        if source.kind != "audio":
-            raise ValueError("Expected an audio reference.")
-        source = source.path
-    elif isinstance(source, dict):
-        source = ingest_audio(source)
-    elif isinstance(source, VideoFromComponents):
-        audio = source.get_components().audio
-        if audio is None:
-            raise ValueError("The video has no audio stream.")
-        source = ingest_audio(audio)
-    elif isinstance(source, VideoFromList):
-        end = min(end, source.get_duration())
-        source = ingest_audio(source.complete_audio) if source.complete_audio is not None else ingest_video_object(source)
-    elif hasattr(source, "get_stream_source"):
-        offset, duration = source.get_active_trim_window()
-        source = source.get_stream_source()
-        if not isinstance(source, (str, os.PathLike)):
-            source = ingest_video_stream(source)
-        if duration:
-            end = min(end, duration)
-        start, end = start + offset, end + offset
-    elif hasattr(source, "save_to"):
-        source = ingest_video_object(source)
-    return resolve_media(source), start, end
+        if kind == "audio" and isinstance(source, dict):
+            return ingest_audio(source, workspace=workspace, target=target.with_suffix(".wav") if target else None)
+        if isinstance(source, torch.Tensor):
+            if kind == "image":
+                return image_source(source[:1], target=target.with_suffix(".png") if target else None)
+            if kind == "mask":
+                return ingest_mask(source, workspace=workspace, target=target)
+            return ingest_video(source[..., :3], 24, workspace=workspace, target=target)
+        if target is None:
+            target = video_source(source, 24)
+        else:
+            source.save_to(str(target))
+        return FrameRef(target, 0, 24) if kind == "image" else target
 
 
 def video_source(source, fps):
     if isinstance(source, torch.Tensor):
         return ingest_video(source, fps)
+    if isinstance(source, VideoFromList):
+        return ingest_video_object(source)
     if isinstance(source, VideoFromComponents):
         components = source.get_components()
         identity = [_digest(components.images, str(components.frame_rate)),

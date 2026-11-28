@@ -8,12 +8,13 @@ import json
 from comfy_api.latest import Caching
 
 from ..media.cache import get_cache, reusable_files
+from ..media.downloads import AUTO_SOURCE
 from ..media.paths import resolve_media
 from .inputs import loader_inputs
 from .loops import begin_chunk_resources, end_chunk_resources
 
 
-LOADERS = {"MNodesLoadVideo", "MNodesLoadAudio", "MNodesLoadImage"}
+LOADERS = {"MNodesLoadVideo", "MNodesLoadImage"}
 INGEST_OPERATIONS = {
     "image": ("ingest-image",),
     "video": ("ingest-video-rgb16", "ingest-encoded-video", "ingest-native-video"),
@@ -33,8 +34,8 @@ def media_input_kinds(node_type, inputs):
     if node_type in {"MNodesH3PlaceVideo", "MNodesH3PlaceImage", "MNodesH3PlaceAudio"}:
         kind = {"MNodesH3PlaceVideo": "video", "MNodesH3PlaceImage": "image", "MNodesH3PlaceAudio": "audio"}[node_type]
         return {name: "mask" if name == "mask" else kind for name in (kind, "mask") if name in inputs}
-    if node_type in {"MNodesH3ChunkedRef2VA", "MNodesH3ChunkStart", "MNodesH3DraftChunkStart", "MNodesH3RefinementChunkStart"}:
-        groups = {"draft": "video", "ref_images": "image", "ref_videos": "video", "ref_video_audios": "audio", "ref_audios": "audio"}
+    if node_type == "MNodesH3ChunkWindow":
+        groups = {"ref_images": "image", "ref_videos": "video", "ref_video_audios": "audio", "ref_audios": "audio"}
         return {name: groups[name.split(".")[0]] for name in inputs if name.split(".")[0] in groups}
     return {}
 
@@ -54,8 +55,8 @@ def request_key(operation, values):
 
 def loader_requests(kind, inputs):
     defaults = {"trim_start": 0, "trim_end": 10, "crop_x": 0, "crop_y": 0,
-                "crop_width": 1, "crop_height": 1, "cookies_file": "", "audio_stream": 0,
-                "megapixels": 0, "format": "none"}
+                "crop_width": 1, "crop_height": 1, "cookies_file": "",
+                "megapixels": 0, "format": "none", "video_source": AUTO_SOURCE, "audio_source": AUTO_SOURCE}
     values = defaults | inputs
     for field in defaults.keys() - {"cookies_file"}:
         if isinstance(values[field], (int, float)):
@@ -69,29 +70,21 @@ def loader_requests(kind, inputs):
         for operation in operations:
             requests[operation] = request_key(operation, {field: values[field] for field in fields})
     if kind == "MNodesLoadVideo":
-        add(("ingest-video-rgb16", "ingest-encoded-video", "ingest-native-video", "ingest-audio"), source)
-        add(("download-video",), ("source", "cookies_file", *timing))
-        add(("video-trim-crop", "video-frame"), (*source, "cookies_file", *timing, *crop, *resize))
-    elif kind == "MNodesLoadAudio":
-        add(("ingest-audio", "ingest-encoded-video", "ingest-native-video"), ("source",))
-        add(("audio-trim",), ("source", "audio_stream", *timing))
+        video_choice = ("video_source",) if values["video_source"] != AUTO_SOURCE else ()
+        audio_choice = ("audio_source",) if values["audio_source"] != AUTO_SOURCE else ()
+        add(INGEST_OPERATIONS["video"], source)
+        add(("download-video",), (*source, "cookies_file", *timing, *video_choice, *audio_choice))
+        add(("video-trim-crop",), (*source, "cookies_file", *timing, *crop, *resize, *video_choice, *audio_choice))
+        add(("video-frame",), (*source, "cookies_file", *timing, *crop, *resize, *video_choice))
     elif kind == "MNodesLoadImage":
         add(("ingest-image",), ("source",))
         add(("image-crop",), ("source", *crop, *resize))
-        requests.update(preview_requests("image", {field: values[field] for field in ("source", *crop, *resize)}))
+        requests.update(image_preview_requests(values["source"]))
     return requests
 
 
-def preview_requests(kind, query):
-    values = {"source": query.get("source", "")}
-    if kind == "audio":
-        stream = query.get("stream", 0)
-        values["audio_stream"] = float(stream) if isinstance(stream, (str, int, float)) else stream
-        values.update(trim_start=0.0, trim_end=None)
-        operations = ("audio-trim",)
-    else:
-        operations = ("image-preview",)
-    return {operation: request_key(operation, values) for operation in operations}
+def image_preview_requests(source):
+    return {"image-preview": request_key("image-preview", {"source": source})}
 
 
 def loader_files(function):
@@ -137,9 +130,6 @@ class WorkflowCache(Caching.CacheProvider):
                             continue
                         inputs = loader_inputs(prompt, node_id)
                         requests.update(loader_requests(node["class_type"], inputs).values())
-                        if node["class_type"] == "MNodesLoadAudio":
-                            requests.update(preview_requests("audio", {"source": inputs["source"],
-                                "stream": inputs.get("audio_stream", 0)}).values())
                     get_cache().cleanup(requests, sources)
                 break
 

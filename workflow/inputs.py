@@ -11,6 +11,19 @@ from ..media.cache import source_record
 from ..media.paths import resolve_media
 
 
+def evict_output(cache, node_id):
+    local = cache._get_cache_for(node_id) if isinstance(cache, HierarchicalCache) else cache
+    if local is None or isinstance(local, NullCache):
+        return
+    key = local.cache_key_set.get_data_key(node_id)
+    local.cache.pop(key, None)
+    if isinstance(local, LRUCache):
+        local.used_generation.pop(key, None)
+        local.children.pop(key, None)
+    if isinstance(local, RAMPressureCache):
+        local.timestamps.pop(key, None)
+
+
 def release_consumed_media(cls, fields):
     """Evict completed tensor producers once their media has been spooled to files.
 
@@ -50,17 +63,7 @@ def release_consumed_media(cls, fields):
         if value is None:
             value = scheduler.execution_cache.get(current, {}).get(ancestor)
         if value is not None and in_memory(value.outputs):
-            cache = scheduler.output_cache
-            if isinstance(cache, HierarchicalCache):
-                cache = cache._get_cache_for(ancestor)
-            if cache is not None and not isinstance(cache, NullCache):
-                key = cache.cache_key_set.get_data_key(ancestor)
-                cache.cache.pop(key, None)
-                if isinstance(cache, LRUCache):
-                    cache.used_generation.pop(key, None)
-                    cache.children.pop(key, None)
-                if isinstance(cache, RAMPressureCache):
-                    cache.timestamps.pop(key, None)
+            evict_output(scheduler.output_cache, ancestor)
             scheduler.execution_cache.get(current, {}).pop(ancestor, None)
 
 

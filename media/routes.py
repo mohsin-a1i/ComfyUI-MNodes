@@ -8,14 +8,13 @@ from pathlib import Path
 from aiohttp import web
 import av
 
-from .audio import audio_file, audio_info, audio_waveform
 from .cache import reusable_files
-from .downloads import PREVIEW_MAX_HEIGHT
+from .downloads import AUTO_SOURCE, PREVIEW_MAX_HEIGHT
 from .geometry import geometry
 from .image import image_info, image_preview
 from .paths import list_media, resolve_media
 from .video import inspect_source, output_frame_file
-from ..workflow.cache import loader_requests, preview_requests
+from ..workflow.cache import image_preview_requests, loader_requests
 
 
 def register_routes(server):
@@ -89,10 +88,14 @@ def register_routes(server):
 
     @route("/mnodes/media/video-info")
     def video_metadata(query):
-        info = inspect_source(query.get("source", ""), query.get("cookies", ""))
+        info = inspect_source(query.get("source", ""), query.get("cookies", ""), query.get("video_source", AUTO_SOURCE))
         return {"duration": info["duration"], "fps": info["fps"], "width": info["width"], "height": info["height"],
-                "playback": info.get("playback", ""), "hls": info.get("hls", ""),
-                "hls_rendition": info.get("hls_rendition", ""),
+                "playback": info.get("playback", ""), "playback_audio": info.get("playback_audio", ""),
+                "playback_has_audio": info.get("playback_has_audio"),
+                "has_audio": info.get("has_audio"), "hls": info.get("hls", ""),
+                "hls_rendition": info.get("hls_rendition", ""), "hls_has_audio": info.get("hls_has_audio", False),
+                "prefer_hls": info.get("prefer_hls", False),
+                "video_sources": info["video_sources"], "audio_sources": info["audio_sources"],
                 "preview_max_height": PREVIEW_MAX_HEIGHT}
 
     @route("/mnodes/media/video-frame", file=True, slots=frame_slots)
@@ -101,10 +104,12 @@ def register_routes(server):
         crop, megapixels, format = settings(query)
         inputs = {"source": source, "trim_start": float(query.get("trim_start", 0)), "trim_end": float(query["trim_end"]),
                   "cookies_file": query.get("cookies", ""), "megapixels": megapixels, "format": format,
+                  "video_source": query.get("video_source", AUTO_SOURCE),
                   **dict(zip(("crop_x", "crop_y", "crop_width", "crop_height"), crop))}
         with reusable_files(loader_requests("MNodesLoadVideo", inputs)):
             return output_frame_file(source, inputs["trim_start"], inputs["trim_end"], crop, megapixels, format,
-                                     query.get("end") == "1", inputs["cookies_file"], cancelled)
+                                     query.get("end") == "1", inputs["cookies_file"], cancelled,
+                                     video_source=inputs["video_source"])
 
     @route("/mnodes/media/image-info")
     def image_metadata(query):
@@ -112,19 +117,6 @@ def register_routes(server):
 
     @route("/mnodes/media/image-preview", file=True)
     def image_view(query):
-        with reusable_files(preview_requests("image", query)):
+        with reusable_files(image_preview_requests(query.get("source", ""))):
             return image_preview(query.get("source", ""))
-
-    @route("/mnodes/media/audio-info")
-    def audio_metadata(query):
-        return audio_info(query.get("source", ""), int(query.get("stream", 0)))
-
-    @route("/mnodes/media/audio-preview", file=True)
-    def audio_preview(query):
-        with reusable_files(preview_requests("audio", query)):
-            return audio_file(query.get("source", ""), stream_index=int(query.get("stream", 0)))
-
-    @route("/mnodes/media/audio-waveform")
-    def waveform(query):
-        return audio_waveform(query.get("source", ""), int(query.get("stream", 0)))
 

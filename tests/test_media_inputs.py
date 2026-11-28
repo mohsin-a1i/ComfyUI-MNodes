@@ -28,7 +28,7 @@ class MediaInputTests(MediaTestCase):
     def test_load_image_file_is_shared_by_placements_and_references(self):
         source = Path(folder_paths.get_input_directory()) / "source.png"
         Image.new("RGBA", (128, 64), (20, 80, 160, 127)).save(source)
-        with patch("mnodes_test.media.image.image_tensor", side_effect=AssertionError("loader created a tensor")):
+        with patch("mnodes_test.media.image.image_pixels", side_effect=AssertionError("loader decoded pixels")):
             result = MNodesLoadImage.execute(str(source), .25, 0, .5, 1)
         image_file = result[0]
         entries = json.loads(get_cache().index_path.read_text())["entries"]
@@ -36,10 +36,10 @@ class MediaInputTests(MediaTestCase):
         with patch("mnodes_test.media.image.run_ffmpeg", side_effect=AssertionError("image encoded again")):
             protected = h3nodes.H3PlaceImage.execute(image_file, 1, mode="protect")[0]
             guide = h3nodes.H3PlaceImage.execute(image_file, 1, mode="guide")[0]
-            reference = h3nodes.slots({"ref_image_0": image_file}, "image", {}, "ref_images")
-        self.assertEqual(protected.items[0].media.path, image_file.path)
-        self.assertEqual(guide.items[0].media.path, image_file.path)
-        self.assertEqual(reference[0][1].path, image_file.path)
+            reference = h3nodes.backed(image_file, "image", {}, "ref_images.ref_image_0")
+        self.assertEqual(protected[0].media.path, image_file.path)
+        self.assertEqual(guide[0].media.path, image_file.path)
+        self.assertEqual(reference.path, image_file.path)
         self.assertEqual(json.loads(get_cache().index_path.read_text())["entries"], entries)
         prompt = {"1": {"class_type": "MNodesLoadImage", "inputs": {"source": str(source),
                    "crop_x": .25, "crop_y": 0, "crop_width": .5, "crop_height": 1}},

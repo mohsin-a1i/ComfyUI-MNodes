@@ -3,6 +3,7 @@
 import torch
 import torch.nn.functional as F
 from comfy.nested_tensor import NestedTensor
+from comfy.utils import reshape_mask
 from comfy.ldm.minimax.model import FRAME_PER_TOKEN
 from comfy_extras import nodes_minimax_h3 as h3
 from node_helpers import conditioning_set_values
@@ -22,11 +23,59 @@ def reduce_mask(mask, height, width):
     return torch.stack(result)[None, None]
 
 
-def compose_latent(config, chunk, placements, latent, previous=None):
+def apply_placements(config, chunk, placements, positive, latent):
+    active = tuple(p for p in placements if p.start < chunk.emit_end and p.start + p.duration > chunk.start)
+    if any(p.kind == "audio" for p in active) and config.audio_vae is None:
+        raise ValueError("Connect the audio VAE to apply audio placements.")
+    if any(p.kind != "audio" for p in active) and config.video_vae is None:
+        raise ValueError("Connect the video VAE to apply image or video placements.")
+    encoded = {}
+    if any(not p.is_guide for p in active):
+        latent = compose_latent(config, chunk, active, latent, encoded)
+    return add_guides(config, chunk, active, positive, latent, encoded), latent
+
+
+def placement_frames(config, placement, start, length):
+    if placement.kind == "image":
+        return read_image(placement.media, config.width, config.height, crop=placement.crop)
+    return read_video_window(placement.media, start, length, config.width, config.height,
+                             crop=placement.crop, rgb16=True)
+
+
+def guide_key(placement, start, length):
+    return id(placement.media), placement.crop, start, length
+
+
+def encode_aligned(config, chunk, sources, video, video_mask, encoded):
+    placement, (first, last) = sources[0]
+    length = last - first
+    local = first - chunk.start
+    if placement.mask is not None or local % 17 or (length != 1 and length % 17 != 5):
+        return None
+    source_start = first - placement.start
+    samples = config.video_vae.encode(placement_frames(config, placement, source_start, length))
+    start_token = local // 17 * len(FRAME_PER_TOKEN)
+    tokens = 1 if length == 1 else h3.video_latent_t(length)
+    if samples.shape[:2] != video.shape[:2] or samples.shape[2] != tokens or samples.shape[3:] != video.shape[3:]:
+        raise ValueError("Video VAE does not produce the expected MiniMax H3 latent shape.")
+    video = video.clone()
+    video[:, :, start_token:start_token + tokens] = samples.to(video)
+    video_mask[:, :, start_token:start_token + tokens] = 0 if placement.mode == "protect" else 1
+    if encoded is not None:
+        encoded[guide_key(placement, source_start, length)] = samples
+    return video
+
+
+def compose_latent(config, chunk, placements, latent, shared=None):
     video, audio = latent["samples"].unbind()
+    existing = latent.get("noise_mask")
+    video_mask, audio_mask = existing.unbind() if existing is not None and existing.is_nested else (existing, None)
+    shape = (video.shape[0], 1, *video.shape[2:])
+    video_mask = (reshape_mask(video_mask, shape).to(video.device).clone() if video_mask is not None
+                  else torch.ones(shape, device=video.device))
     count = chunk.end - chunk.start
     sources, outpaint_sources = [], []
-    for placement in placements.items:
+    for placement in placements:
         if placement.kind in ("video", "image", "outpaint_video") and not placement.is_guide:
             bounds = intersection(placement, placement.duration, chunk)
             if bounds:
@@ -34,15 +83,16 @@ def compose_latent(config, chunk, placements, latent, previous=None):
                 if first < last:
                     target = outpaint_sources if placement.kind == "outpaint_video" else sources
                     target.append((placement, (first, last)))
-    if sources:
+    aligned = encode_aligned(config, chunk, sources, video, video_mask, shared) if len(sources) == 1 and not outpaint_sources else None
+    if aligned is not None:
+        video = aligned
+    elif sources:
         plate = torch.zeros(count, config.height, config.width, 3)
         mask = torch.ones(count, config.height, config.width)
+        covered = torch.zeros(count, dtype=torch.float32)
         for placement, (first, last) in sources:
             source_start, local, length = first-placement.start, first-chunk.start, last-first
-            if placement.kind == "image":
-                images = read_image(placement.media, config.width, config.height, crop=placement.crop)
-            else:
-                images = read_video_window(placement.media, source_start, length, config.width, config.height, crop=placement.crop)
+            images = placement_frames(config, placement, source_start, length)
             if placement.mask is not None:
                 values = read_mask_window(placement.mask, source_start, length, config.width, config.height,
                                           crop=placement.crop, source_size=placement.source_size)
@@ -57,30 +107,27 @@ def compose_latent(config, chunk, placements, latent, previous=None):
                 raise ValueError("Two protected placements overlap; separate their protected regions.")
             plate[local:local+length] = torch.where(owned[..., None], plate[local:local+length], images)
             mask[local:local+length] = torch.where(owned, mask[local:local+length], values)
+            covered[local:local+length] = 1
         valid = chunk.emit_end-chunk.start
         if valid < count:
             plate[valid:] = plate[valid-1]
             mask[valid:] = mask[valid-1]
+            covered[valid:] = covered[valid-1]
         encoded = config.video_vae.encode(plate)
         if tuple(encoded.shape) != tuple(video.shape):
             raise ValueError("Video VAE does not produce the expected MiniMax H3 latent shape.")
-        video = encoded.to(video)
-        video_mask = reduce_mask(mask, video.shape[-2], video.shape[-1]).to(video.device)
-        if video_mask.shape[2] != video.shape[2]:
+        placed_mask = reduce_mask(mask, video.shape[-2], video.shape[-1]).to(video.device)
+        if placed_mask.shape[2] != video.shape[2]:
             raise ValueError("Mask timing does not match the MiniMax H3 VAE.")
-    else:
-        video_mask = torch.ones(1, 1, video.shape[2], video.shape[3], video.shape[4], device=video.device)
+        touched = reduce_mask(covered[:, None, None], 1, 1).to(device=video.device, dtype=torch.bool)
+        video = torch.where(touched, encoded.to(video), video)
+        video_mask = torch.where(touched, placed_mask, video_mask)
+    elif outpaint_sources:
+        video = video.clone()
     for placement, (first, last) in outpaint_sources:
         video, video_mask = place_outpaint(config, chunk, placement, first, last, video, video_mask)
-    if previous is not None:
-        # The preceding chunk owns the overlap, including protection applied during that generation.
-        steps = previous.shape[2]
-        if previous.shape[:2] != video.shape[:2] or previous.shape[3:] != video.shape[3:] or steps > video.shape[2]:
-            raise ValueError("Overlap geometry does not match the current chunk.")
-        video[:, :, :steps] = previous.to(video)
-        video_mask[:, :, :steps] = 0
-    audio, audio_mask = compose_audio(config, chunk, placements, audio)
-    return {"samples": NestedTensor((video, audio)), "noise_mask": NestedTensor((video_mask, audio_mask))}
+    audio, audio_mask = compose_audio(config, chunk, placements, audio, audio_mask)
+    return {**latent, "samples": NestedTensor((video, audio)), "noise_mask": NestedTensor((video_mask, audio_mask))}
 
 
 def place_outpaint(config, chunk, placement, first, last, video, video_mask):
@@ -88,7 +135,7 @@ def place_outpaint(config, chunk, placement, first, last, video, video_mask):
     x, y, right, bottom = placement.padding
     _, _, width, height = placement.crop
     if (width + x + right, height + y + bottom) != (config.width, config.height):
-        raise ValueError("Connect H3 Place Video for Outpainting's width and height outputs to H3 Chunked Ref2VA.")
+        raise ValueError("Connect H3 Place Video for Outpainting's width and height to MiniMax H3 Reference to Video.")
     count, local, length = chunk.end - chunk.start, first - chunk.start, last - first
     frames = read_video_window(source, first - placement.start, length, crop=placement.crop)
     plate = torch.zeros(count, frames.shape[1], frames.shape[2], 3)
@@ -114,16 +161,17 @@ def place_outpaint(config, chunk, placement, first, last, video, video_mask):
     return video, video_mask
 
 
-def compose_audio(config, chunk, placements, audio):
-    sources = [p for p in placements.items if p.kind == "audio" and not p.is_guide
+def compose_audio(config, chunk, placements, audio, audio_mask=None):
+    sources = [p for p in placements if p.kind == "audio" and not p.is_guide
                and intersection(p, p.duration, chunk)]
     if not sources:
-        return audio, torch.ones(1, 1, 1, audio.shape[-1], device=audio.device)
+        return audio, audio_mask if audio_mask is not None else torch.ones(1, 1, 1, audio.shape[-1], device=audio.device)
     rate = config.audio_vae.audio_sample_rate
     hop = rate // h3.AUDIO_LATENT_FPS
     samples = audio.shape[-1] * hop
     plate = torch.zeros(1, 2, samples)
     mask = torch.ones(1, 1, samples)
+    covered = torch.zeros_like(mask)
     for placement in sources:
         first, last = intersection(placement, placement.duration, chunk)
         last = min(last, chunk.emit_end)
@@ -139,32 +187,43 @@ def compose_audio(config, chunk, placements, audio):
             raise ValueError("Two protected audio placements overlap.")
         plate[:, :, start:start+length] = torch.where(owned, plate[:, :, start:start+length], wave[..., :length])
         mask[:, :, start:start+length] = torch.where(owned, 0., 1. if placement.mode == "regenerate" else 0.)
+        covered[:, :, start:start+length] = 1
     encoded = config.audio_vae.encode(plate.movedim(1, -1))
     if tuple(encoded.shape) != tuple(audio.shape):
         raise ValueError("Audio VAE does not produce the expected MiniMax H3 latent shape.")
-    return encoded.to(audio), F.max_pool1d(mask, hop, hop)[:, :, None].to(audio.device)
+    touched = F.max_pool1d(covered, hop, hop)[:, :, None].to(device=audio.device, dtype=torch.bool)
+    placed_mask = F.max_pool1d(mask, hop, hop)[:, :, None].to(audio.device)
+    if audio_mask is not None:
+        audio_mask = reshape_mask(audio_mask, (audio.shape[0], 1, *audio.shape[2:])).to(audio.device)
+        placed_mask = torch.where(touched, placed_mask, audio_mask)
+    return torch.where(touched, encoded.to(audio), audio), placed_mask
 
 
-def add_guides(config, chunk, placements, positive, latent, previous=None):
-    if previous is not None:
-        # Give H3 a time-aligned guide to the previous chunk's generated frames.
-        keyframes = [{"resolved_frame_index": 0, "latent": previous},
-                     *positive[0][1].get("minimax_keyframes", [])]
-        positive = conditioning_set_values(positive, {"minimax_keyframes": keyframes})
-    for placement in placements.items:
+def add_encoded_guide(positive, frame, samples):
+    keyframes = [*positive[0][1].get("minimax_keyframes", ()), {"resolved_frame_index": frame, "latent": samples}]
+    return conditioning_set_values(positive, {"minimax_keyframes": keyframes})
+
+
+def add_guides(config, chunk, placements, positive, latent, shared=None):
+    shared = shared or {}
+    for placement in placements:
         if not placement.is_guide:
             continue
         if placement.kind == "image":
-            if chunk.emit_start <= placement.start < chunk.emit_end:
-                positive = h3.MiniMaxH3AddGuide.execute(positive=positive, latent=latent,
-                    frame_idx=placement.start-chunk.start, vae=config.video_vae,
-                    image=read_image(placement.media, config.width, config.height, crop=placement.crop))[0]
+            if chunk.start <= placement.start < chunk.emit_end:
+                frame = placement.start - chunk.start
+                encoded = shared.get(guide_key(placement, 0, 1))
+                if encoded is not None:
+                    positive = add_encoded_guide(positive, frame, encoded)
+                else:
+                    positive = h3.MiniMaxH3AddGuide.execute(positive=positive, latent=latent,
+                        frame_idx=frame, vae=config.video_vae, image=placement_frames(config, placement, 0, 1))[0]
             continue
         from_audio = placement.kind == "audio"
         bounds = intersection(placement, placement.duration, chunk)
         if not bounds:
             continue
-        first = max(bounds[0], chunk.emit_start) if from_audio else bounds[0]
+        first = bounds[0]
         last = min(bounds[1], chunk.emit_end)
         while first < last:
             remaining = last-first
@@ -181,8 +240,13 @@ def add_guides(config, chunk, placements, positive, latent, previous=None):
                     length = remaining
                 else:
                     padded_length = length
-                frames = read_video_window(placement.media, first-placement.start, length, config.width, config.height,
-                                           crop=placement.crop)
+                source_start = first - placement.start
+                encoded = shared.get(guide_key(placement, source_start, length)) if padded_length == length else None
+                if encoded is not None:
+                    positive = add_encoded_guide(positive, first - chunk.start, encoded)
+                    first += length
+                    continue
+                frames = placement_frames(config, placement, source_start, length)
                 if padded_length > length:
                     frames = torch.cat((frames, frames[-1:].expand(padded_length-length, -1, -1, -1)))
                 kwargs.update(image=frames, vae=config.video_vae)

@@ -26,19 +26,19 @@ Success, failure, and Stop do not delete working files. Generation data is never
 | `<key>.mkv` / ingest-video-rgb16, ingest-encoded-video, ingest-native-video | Tensor, encoded stream, or native video saved to disk |
 | `<key>.mkv` / download-video | Downloaded URL section |
 | `<key>.mkv` / video-trim-crop | Processed video output |
-| `<key>.wav` / ingest-audio, audio-trim | Saved waveform or extracted/trimmed audio |
+| `<key>.wav` / ingest-audio | Waveform saved for file-backed references and placements |
 | `work-<id>-*` | Pending results, encoder logs, downloader fragments, and cookie copies |
-| `work-<id>-chunk-<number>.mkv` | Generated H3 segment, excluding already emitted overlap |
-| `work-<id>-preview-chunk-<number>.mp4` | Browser playback of a completed segment |
-| `work-<id>-preview-draft-0.mp4`, `...-1.mp4` | Two alternating silent TinyVAE drafts, with atomic pending replacements |
-| `work-<id>-overlap.safetensors`, `...-overlap.pending` | Current run's overlap and its pending replacement |
-| `work-<id>-concat.txt`, `...-movie.mp4` | Assembly list and temporary final movie |
+| `work-<id>-chunk-<number>.mkv` | Decoded H3 chunk shared by trim selections, loop references, and assembly |
+| `work-<id>-ref-<iteration>-<slot>.png/.wav/.mkv`, `work-<id>-place-*.png/.wav/.mkv` | In-memory media produced inside the loop and used as a reference or placement. File-backed selections reuse their source |
+| `work-<id>-preview-<session>-chunk-<number>.mp4` | Browser playback of a completed segment |
+| `work-<id>-preview-<session>-draft-0.mp4`, `...-1.mp4` | Two alternating silent TinyVAE drafts, with atomic pending replacements |
+| `work-<id>-movie.mp4` | Temporary assembled movie |
 | `index.json`, `mnodes-index.pending`, `lock-*.lock` | Atomic index updates and writer coordination |
 
 ## Reuse
 
 A cache key includes operation, output type, source fingerprints, and effective settings or tensor content. Identical tensor inputs share one ingestion result. Equivalent crops share their processed file. Unchanged browser-compatible media uses its original file. Lookup validates the result and its sources before reuse.
 
-Video boundary frames use FFmpeg with the output crop, resize, and FPS filters. The thumbnail route reads from the source rendition directly, and remote workflow runs extract their frame outputs from the processed local clip. Load Video reuses matching PNGs. Remote video playback streams in the browser. Waveforms are calculated on demand without another cache file. H3 reference windows and outpainting do not create additional media cache files.
+Video boundary frames use FFmpeg with the output crop, resize, and FPS filters. The thumbnail route reads from the source rendition directly, and remote workflow runs extract their frame outputs from the processed local clip. Load Video reuses matching PNGs. Remote video playback streams in the browser. H3 reference windows, selected chunk frames, and outpainting use the existing media files.
 
 Locks serialize writers and protect active work during cleanup. Reading an existing file does not require its writer lock; producing a preview does. Publication atomically replaces a pending result. All remaining work files wait for the next workflow-start sweep.

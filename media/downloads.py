@@ -43,6 +43,7 @@ _USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:160.0) Gecko/201
 _HLS_PROTOCOLS = ("m3u8", "m3u8_native")
 PREVIEW_MAX_HEIGHT = 720
 DOWNLOAD_QUALITY = "highest-resolution"
+AUTO_SOURCE = "auto"
 _QUALITY_ARGS = ["--format-sort-force", "-S", "res,fps,tbr"]
 _HLS_OPTIONS = {
     "protocol_whitelist": "http,https,tcp,tls,crypto",
@@ -84,11 +85,11 @@ def _stream_headers(data, selected):
             if name in headers and not any(char in headers[name] for char in "\r\n")}
 
 
-def _stream_options(url, headers=None, cookies_file=None):
+def _stream_options(url, headers=None, cookies_file=None, *, hls=False):
     if urlsplit(url).scheme not in ("http", "https"):
         return {}
     headers = (headers or {}) | _request_headers(url) | {"accept-encoding": "gzip, deflate"}
-    options = dict(_HLS_OPTIONS) if _is_hls(url) else {}
+    options = dict(_HLS_OPTIONS) if hls or _is_hls(url) else {}
     options.update(rw_timeout="15000000", headers="".join(f"{name}: {value}\r\n" for name, value in headers.items()))
     if cookies_file:
         jar = MozillaCookieJar(str(resolve_media(cookies_file)))
@@ -102,8 +103,8 @@ def _stream_options(url, headers=None, cookies_file=None):
     return options
 
 
-def stream_input(url, headers=None, cookies_file=None):
-    return [arg for name, value in _stream_options(url, headers, cookies_file).items()
+def stream_input(url, headers=None, cookies_file=None, *, hls=False):
+    return [arg for name, value in _stream_options(url, headers, cookies_file, hls=hls).items()
             for arg in (f"-{name}", value)]
 
 
@@ -111,37 +112,126 @@ def _preview_rank(item):
     height = item.get("height") or 0
     # Prefer the largest rendition within the cap, or the smallest above it.
     return (0 < height <= PREVIEW_MAX_HEIGHT, bool(height),
-            height if height <= PREVIEW_MAX_HEIGHT else -height,
-            item.get("acodec") not in (None, "none"))
+            height if height <= PREVIEW_MAX_HEIGHT else -height)
 
 
-def _direct_preview(source, data, formats):
-    # A plain video element needs a media file URL, not a streaming manifest.
-    candidates = []
-    base_referer = _request_headers(source)["referer"]
+def _has_audio(item):
+    return item.get("acodec") not in (None, "none") or bool(item.get("has_audio"))
+
+
+def _direct_audio(item, separate):
+    return _has_audio(item) or (item.get("acodec") == "none" and separate is not None)
+
+
+def _browser_files(source, data, formats):
+    referer = _request_headers(source)["referer"]
     for item in formats:
-        url = item.get("url")
-        if not url or item.get("protocol") not in ("http", "https") or item.get("vcodec") == "none":
+        if not item.get("url") or item.get("protocol") not in ("http", "https"):
             continue
         headers = _stream_headers(data, item)
-        referer = headers.get("referer", "").rstrip("/")
-        if "origin" in headers or referer not in ("", base_referer):
+        if "origin" not in headers and headers.get("referer", "").rstrip("/") in ("", referer):
+            yield item
+
+
+def _direct_preview(formats, separate):
+    # A plain video element needs a media file URL, not a streaming manifest.
+    candidates = []
+    for item in formats:
+        if item.get("vcodec") == "none":
             continue
         codec = item.get("vcodec") or ""
         if not ((item.get("ext") == "mp4" and (not codec or codec.startswith(("avc1", "h264"))))
                 or (item.get("ext") == "webm" and (not codec or codec.startswith(("vp8", "vp9", "vp09", "av01"))))):
             continue
-        rank = (*_preview_rank(item), item.get("ext") == "mp4")
+        rank = (_direct_audio(item, separate), *_preview_rank(item), _has_audio(item), item.get("ext") == "mp4")
         candidates.append((rank, item))
     return max(candidates, key=lambda candidate: candidate[0])[1] if candidates else None
 
 
-def inspect_url(url, cookies_file=""):
+def _direct_preview_audio(formats):
+    def rank(item):
+        return (item["ext"] == "m4a", item.get("abr") or item.get("tbr") or 0)
+    candidates = [item for item in formats if item.get("vcodec") == "none" and (
+        (item.get("ext") == "m4a" and (item.get("acodec") or "").startswith(("mp4a", "aac"))) or
+        (item.get("ext") == "webm" and item.get("acodec") in ("opus", "vorbis")))]
+    return max(candidates, key=rank, default=None)
+
+
+def _preview_options(url, data, videos):
+    audio_only = [item for item in data.get("formats", []) if item.get("vcodec") == "none"]
+    browser_files = list(_browser_files(url, data, [*videos, *audio_only]))
+    separate = _direct_preview_audio(browser_files)
+    direct = _direct_preview(browser_files, separate)
+    options = {}
+    if direct:
+        options["playback"] = direct["url"]
+        if _has_audio(direct) or direct.get("acodec") == "none":
+            options["playback_has_audio"] = _direct_audio(direct, separate)
+        if separate and not _has_audio(direct) and direct.get("acodec") == "none":
+            options["playback_audio"] = separate["url"]
+
+    hls = [item for item in videos if item.get("protocol") in _HLS_PROTOCOLS]
+    audio_manifests = {item["manifest_url"] for item in audio_only if item.get("protocol") in _HLS_PROTOCOLS
+                       and item.get("manifest_url")}
+
+    def hls_rank(item):
+        return (_has_audio(item) or item.get("manifest_url") in audio_manifests, *_preview_rank(item))
+
+    if hls:
+        stream = max(hls, key=hls_rank)
+        options["hls"] = stream.get("manifest_url") or stream["url"]
+        options["hls_rendition"] = stream["url"]
+        options["hls_has_audio"] = hls_rank(stream)[0]
+        options["prefer_hls"] = not direct or hls_rank(stream) > (_direct_audio(direct, separate), *_preview_rank(direct))
+
+    if any(_has_audio(item) for item in [*videos, *audio_only]) or audio_manifests:
+        options["has_audio"] = True
+    elif not hls and all(item.get("acodec") == "none" for item in videos):
+        options["has_audio"] = False
+    return options
+
+
+def _probe_video(item, headers, cookies_file):
+    options = _stream_options(item["url"], headers, cookies_file, hls=item.get("protocol") in _HLS_PROTOCOLS)
+    with av.open(item["url"], options=options, timeout=(15, 15)) as container:
+        if not container.streams.video:
+            raise ValueError("This URL has no video stream.")
+        stream = container.streams.video[0]
+        return dict(item, width=stream.width, height=stream.height, fps=float(stream.average_rate or 30),
+                    duration=float(container.duration or 0) / av.time_base, has_audio=bool(container.streams.audio))
+
+
+def _video_rank(item):
+    return ((item.get("width") or 0) * (item.get("height") or 0), item.get("fps") or 0, item.get("tbr") or 0)
+
+
+def _audio_rank(item):
+    return (item.get("abr") or item.get("tbr") or 0, item.get("asr") or 0)
+
+
+def _available_sources(formats, label):
+    return [{"id": key, "label": f"{label(item)} [{key}]"} for key, item in formats.items()]
+
+
+def _video_label(item):
+    resolution = f"{item['width']} x {item['height']}" if item.get("width") and item.get("height") else "Video"
+    return " · ".join(part for part in (resolution, f"{item['fps']:g} FPS" if item.get("fps") else "",
+                                         item.get("vcodec", "")) if part)
+
+
+def _audio_label(item):
+    bitrate = item.get("abr") or item.get("tbr")
+    language = item.get("format_note") or item.get("language")
+    return " · ".join(part for part in (language, item.get("acodec") or "Audio",
+                                         f"{bitrate:g} kbps" if bitrate else "") if part)
+
+
+def _inspect_url(url, cookies_file):
     cookie = source_record(resolve_media(cookies_file)) if cookies_file else None
     key = (url, json.dumps(cookie, sort_keys=True))
     with _info_lock:
         if key in _info and time.monotonic() - _info[key][0] < 60:
-            return _info[key][1].copy()
+            return _info[key][1]
     with get_cache().scratch("url-inspection") as workspace:
         result = subprocess.run([_binary(), "--no-playlist", "--no-cache-dir", "--dump-single-json", "--skip-download", *_QUALITY_ARGS,
                                  *_yt_dlp_headers(url), *_cookies(cookies_file, workspace), "--", url],
@@ -157,42 +247,58 @@ def inspect_url(url, cookies_file=""):
         raise ValueError("This URL has no video stream.")
 
     # yt-dlp gives us the rendition URLs. Probe only variants without declared dimensions.
-    def probe(item):
-        options = _stream_options(item["url"], _stream_headers(data, item), cookies_file)
-        with av.open(item["url"], options=options, timeout=(15, 15)) as container:
-            if not container.streams.video:
-                raise ValueError("This URL has no video stream.")
-            stream = container.streams.video[0]
-            return dict(item, width=stream.width, height=stream.height, fps=float(stream.average_rate or 30),
-                        duration=float(container.duration or 0) / av.time_base)
-
     if _is_hls(url) or all(item.get("protocol") in _HLS_PROTOCOLS for item in formats):
-        formats = [probe(item) if not (item.get("width") and item.get("height")) else item for item in formats]
-    selected = max(formats, key=lambda item: (
-        (item.get("width") or 0) * (item.get("height") or 0), item.get("fps") or 0, item.get("tbr") or 0))
+        formats = [_probe_video(item, _stream_headers(data, item), cookies_file)
+                   if not (item.get("width") and item.get("height")) else item for item in formats]
+    selected = max(formats, key=_video_rank)
     if not all(selected.get(key) for key in ("width", "height", "fps")) or not (data.get("duration") or selected.get("duration")):
-        selected = probe(selected)
+        selected = _probe_video(selected, _stream_headers(data, selected), cookies_file)
     formats = [selected if item["url"] == selected["url"] else item for item in formats]
     duration = data.get("duration") or selected.get("duration")
     if not duration:
         raise ValueError("This URL has no seekable video with a known duration.")
+    selectable_protocols = ("http", "https", *_HLS_PROTOCOLS)
+    videos = {str(item["format_id"]): item for item in sorted(formats, key=_video_rank, reverse=True)
+              if item.get("protocol") in selectable_protocols and item.get("format_id") is not None}
+    audios = {str(item["format_id"]): item for item in sorted(data.get("formats", []), key=_audio_rank, reverse=True)
+              if item.get("protocol") in selectable_protocols and item.get("format_id") is not None
+              and item.get("vcodec") == "none" and item.get("acodec") != "none" and item.get("url")}
     info = {"path": selected["url"],
             "duration": float(duration), "fps": selected["fps"],
-            "width": selected["width"], "height": selected["height"], "headers": _stream_headers(data, selected)}
+            "width": selected["width"], "height": selected["height"], "headers": _stream_headers(data, selected),
+            "hls_input": selected.get("protocol") in _HLS_PROTOCOLS,
+            "video_sources": _available_sources(videos, _video_label),
+            "audio_sources": _available_sources(audios, _audio_label)}
     info["fps"] = float(info["fps"])
-    direct_preview = _direct_preview(url, data, formats)
-    hls = [item for item in formats if item.get("protocol") in _HLS_PROTOCOLS]
-    if hls:
-        browser_stream = max(hls, key=_preview_rank)
-        info["hls"] = browser_stream.get("manifest_url") or browser_stream["url"]
-        info["hls_rendition"] = browser_stream["url"]
-    if direct_preview and (not hls or _preview_rank(direct_preview) >= _preview_rank(browser_stream)):
-        info["playback"] = direct_preview["url"]
+    info.update(_preview_options(url, data, formats))
+    common = {"http_headers": data.get("http_headers")}
+    result = (info, selected, videos, audios, common)
     with _info_lock:
-        _info[key] = (time.monotonic(), info)
+        _info[key] = (time.monotonic(), result)
         if len(_info) > 32:
             del _info[next(iter(_info))]
-    return info.copy()
+    return result
+
+
+def select_source(choices, selection, default, kind):
+    if selection == AUTO_SOURCE:
+        return default
+    if selection not in choices:
+        raise ValueError(f"The selected {kind} source is unavailable. Choose another source or Auto.")
+    return choices[selection]
+
+
+def inspect_url(url, cookies_file="", video_source=AUTO_SOURCE):
+    info, default, videos, _, data = _inspect_url(url, cookies_file)
+    video = select_source(videos, video_source, default, "video")
+    if video is default:
+        return info.copy()
+    headers = _stream_headers(data, video)
+    if not all(video.get(key) for key in ("width", "height", "fps")):
+        video = _probe_video(video, headers, cookies_file)
+    return {**info, "path": video["url"], "headers": headers, "width": video["width"], "height": video["height"],
+            "hls_input": video.get("protocol") in _HLS_PROTOCOLS,
+            "fps": float(video["fps"]), "duration": float(video.get("duration") or info["duration"])}
 
 
 def _access_denied(error):
@@ -207,22 +313,49 @@ def _download_error(error, default):
     return error.strip() or default
 
 
-def download_video(url, start, end, cookies_file=""):
+def _selected_streams(url, cookies_file, video_source, audio_source):
+    _, default, videos, audios, data = _inspect_url(url, cookies_file)
+    video = select_source(videos, video_source, default, "video")
+    manifest = video.get("manifest_url")
+    matching_audio = next((item for item in audios.values() if manifest and item.get("manifest_url") == manifest), None)
+    fallback = None
+    if not _has_audio(video):
+        fallback = matching_audio
+        if fallback is None and video.get("acodec") == "none":
+            fallback = next(iter(audios.values()), None)
+    audio = select_source(audios, audio_source, fallback, "audio")
+    inputs = [(item["url"], _stream_headers(data, item), item.get("protocol") in _HLS_PROTOCOLS)
+              for item in (video, audio) if item is not None]
+    return inputs, ["-map", "0:v:0", "-map", "1:a:0" if audio else "0:a:0?"]
+
+
+def _download_streams(inputs, mapping, start, end, cookies_file, target):
+    args = []
+    for url, headers, hls in inputs:
+        args += [*stream_input(url, headers, cookies_file, hls=hls), "-ss", start, "-i", url]
+    if end is not None:
+        args += ["-t", end - start]
+    codecs = ["-c:v", "ffv1", "-c:a", "flac"] if start or end is not None else ["-c", "copy"]
+    run_ffmpeg([*args, *mapping, *codecs, target])
+
+
+def download_video(url, start, end, cookies_file="", *, video_source=AUTO_SOURCE, audio_source=AUTO_SOURCE):
     if not url.lower().startswith(("http://", "https://")):
         raise ValueError("Use an HTTP or HTTPS video URL.")
     if start < 0 or (end is not None and end <= start):
         raise ValueError("The end time must be after the start time.")
     sources = [resolve_media(cookies_file)] if cookies_file else []
+    selected = {name: choice for name, choice in (("video_source", video_source), ("audio_source", audio_source))
+                if choice != AUTO_SOURCE}
     def write(target, workspace):
-        if _is_hls(url):
-            trimmed = bool(start or end is not None)
-            duration = ["-t", str(end - start)] if end is not None else []
-            codecs = ["-c:v", "ffv1", "-c:a", "flac"] if trimmed else ["-c", "copy"]
+        if selected or _is_hls(url):
             try:
-                # Keep the master playlist so FFmpeg can see its alternate audio.
-                # Automatic stream selection chooses the largest video rendition.
-                run_ffmpeg([*stream_input(url, cookies_file=cookies_file), "-ss", start, "-i", url,
-                            *duration, "-sn", "-dn", *codecs, target])
+                if selected:
+                    inputs, mapping = _selected_streams(url, cookies_file, video_source, audio_source)
+                else:
+                    # Keep the master playlist so FFmpeg can choose the video and audio.
+                    inputs, mapping = [(url, None, True)], ["-sn", "-dn"]
+                _download_streams(inputs, mapping, start, end, cookies_file, target)
             except ValueError as error:
                 raise ValueError(_download_error(str(error), "Video download failed.")) from None
             return
@@ -242,4 +375,4 @@ def download_video(url, start, end, cookies_file=""):
         os.replace(files[0], target)
     return get_cache().build("download-video", ".mkv", write, sources=sources,
         settings={"url": url, "start": float(start), "end": float(end) if end is not None else None,
-                  "quality": DOWNLOAD_QUALITY})
+                  "quality": DOWNLOAD_QUALITY, **selected})

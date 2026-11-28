@@ -4,18 +4,42 @@ import { addFramePreviews } from "./shared/frame_previews.js";
 import { addPathAutocomplete } from "./shared/path_autocomplete.js";
 import { CROP_FIELDS, createCropEditor } from "./shared/crop_selection.js";
 import { createSeekBar, mediaButton, setMediaIcon } from "./shared/media_controls.js";
-import { getResizeGeometry, normalizeResizeWidgets } from "./shared/resize.js";
+import { getResizeGeometry, normalizeResizeWidgets, resizeParams } from "./shared/resize.js";
 import { fitPreview, previewHeight } from "./shared/preview_layout.js";
+import { attachPreviewAudio } from "./shared/preview_audio.js";
 import { timestamp, timestampInput, videoTrim, playbackPosition } from "./shared/video_timing.js";
 
+const AUTO_SOURCE = "auto";
+
+function outputSourceWidget(widget) {
+    if (!widget) return null;
+    function show(visible) {
+        widget.hidden = !visible;
+    }
+    return {
+        show,
+        update(sources) {
+            const labels = new Map([[AUTO_SOURCE, "Auto"], ...sources.map(({id, label}) => [id, label])]);
+            widget.options.values = [...labels.keys()];
+            widget.options.getOptionLabel = value => labels.get(value) ?? value;
+            if (!labels.has(widget.value)) widget.value = AUTO_SOURCE;
+            show(sources.length > 1);
+        },
+    };
+}
+
 function previewLevel(levels, cap) {
-    const known = levels.map((level, index) => ({index, height: level.height, bitrate: level.bitrate}))
+    const indexed = levels.map((level, index) => ({index, height: level.height, bitrate: level.bitrate,
+        audio: Boolean(level.audioCodec || level.audioGroups?.length)}));
+    const audible = indexed.filter(level => level.audio);
+    const candidates = audible.length ? audible : indexed;
+    const known = candidates
         .filter(level => level.height > 0);
     const withinCap = known.filter(level => level.height <= cap);
     if (withinCap.length) return withinCap.sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)[0].index;
     if (known.length) return known.sort((a, b) => a.height - b.height || a.bitrate - b.bitrate)[0].index;
     // Some manifests omit resolution. Prefer the lowest bitrate in that case.
-    return levels.reduce((best, level, index) => level.bitrate < levels[best].bitrate ? index : best, 0);
+    return candidates.reduce((best, level) => level.bitrate < best.bitrate ? level : best).index;
 }
 
 app.registerExtension({
@@ -29,15 +53,19 @@ app.registerExtension({
             const widgets = Object.fromEntries((node.widgets || []).map(widget => [widget.name, widget]));
             const source = widgets.source;
             if (!source || CROP_FIELDS.some(name => !widgets[name])) return;
+            const outputVideo = outputSourceWidget(widgets.video_source);
+            const outputAudio = outputSourceWidget(widgets.audio_source);
+            outputVideo?.update([]);
+            outputAudio?.update([]);
             const closeAutocomplete = addPathAutocomplete(source, "video");
             const closeCookieAutocomplete = widgets.cookies_file ? addPathAutocomplete(widgets.cookies_file, "cookies") : () => {};
             const screen = document.createElement("div");
             Object.assign(screen.style, {position: "relative", width: "100%", height: "100%", overflow: "hidden"});
             const player = document.createElement("video");
             player.controls = false;
-            player.muted = true;
             player.preload = "metadata";
             player.playsInline = true;
+            const previewAudio = attachPreviewAudio(player, previewAudioFailed);
             Object.assign(player.style, {position: "absolute", display: "none"});
             const surface = document.createElement("div");
             Object.assign(surface.style, {position: "absolute", overflow: "hidden", display: "none", zIndex: "1", pointerEvents: "auto"});
@@ -82,7 +110,7 @@ app.registerExtension({
                 player.src = api.apiURL("/mnodes/media/video?file=" + encodeURIComponent(value));
             }
             let info, trim, revision = 0, timer, geometryRevision = 0, geometryTimer, requestedSource, configuring = false;
-            let hls, hlsStarted;
+            let hls, hlsStarted, directStarted, trackRevision = 0;
             const pendingFrames = new Set();
             const startWidget = widgets.trim_start, endWidget = widgets.trim_end;
             for (const widget of [startWidget, endWidget]) timestampInput(widget);
@@ -127,7 +155,7 @@ app.registerExtension({
             }
             const controls = document.createElement("div");
             Object.assign(controls.style, {display: "flex", alignItems: "center", width: "100%", color: "var(--input-text, #ddd)"});
-            const play = mediaButton("play", "Play"), sound = mediaButton("muted", "Unmute");
+            const play = mediaButton("play", "Play"), sound = mediaButton("volume", "Mute");
             const timeline = createSeekBar("Video position", time => {
                 if (player.readyState && trim) player.currentTime = Math.max(trim.start, Math.min(trim.lastTime, time));
                 sync();
@@ -171,8 +199,9 @@ app.registerExtension({
                 if (!player.paused) return player.pause();
                 if (player.currentTime < start() || player.currentTime >= end()) player.currentTime = start();
                 player.play().catch(error => console.warn("Video playback failed", error));
+                previewAudio.resume();
             };
-            sound.onclick = () => { player.muted = !player.muted; sync(); };
+            sound.onclick = () => { player.muted = !player.muted; previewAudio.resume(); sync(); };
             let playbackFrame;
             function followPlayback() {
                 if (!player.requestVideoFrameCallback || player.paused) return;
@@ -197,24 +226,58 @@ app.registerExtension({
                         fps: frameRate || 30, browserOnly: true}, resetBrowserTrim);
                 }
                 if (trim) player.currentTime = trim.start;
-                previewStatus.textContent = info?.browserOnly ? "Preview only. ComfyUI could not inspect this stream." : "";
+                if (info?.browserOnly) previewStatus.textContent = "Preview only. ComfyUI could not inspect this stream.";
+                else if (info?.playback_has_audio === false && player.src === info.playback && info.has_audio !== false) {
+                    previewStatus.textContent = "This preview has no playable audio track.";
+                }
                 fit(); sync();
             };
             const observer = new ResizeObserver(fit);
             observer.observe(screen);
-            const height = () => info?.width && info?.height ? previewHeight(node.size[0], info.width, info.height) : 220;
+            const height = () => {
+                const width = player.videoWidth || info?.width, height = player.videoHeight || info?.height;
+                return width && height ? previewHeight(node.size[0], width, height) : 220;
+            };
             node.addDOMWidget("crop_preview", "video-preview", screen, {serialize: false, getMinHeight: height, getMaxHeight: height});
             const playbackHeight = () => previewStatus.textContent ? 104 : 84;
             node.addDOMWidget("playback", "video-controls", playback, {serialize: false, getMinHeight: playbackHeight, getMaxHeight: playbackHeight});
             const updateFrames = addFramePreviews(this);
-            function params() {
-                return new URLSearchParams({source: String(requestedSource || ""), cookies: String(widgets.cookies_file?.value || "")});
+            function params(videoSource = widgets.video_source?.value) {
+                const query = new URLSearchParams({source: String(requestedSource || ""), cookies: String(widgets.cookies_file?.value || "")});
+                if (videoSource && videoSource !== AUTO_SOURCE) query.set("video_source", videoSource);
+                return query;
+            }
+            async function inspectVideo(videoSource) {
+                const response = await api.fetchApi("/mnodes/media/video-info?" + params(videoSource));
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || "Could not inspect video.");
+                return data;
+            }
+            function updateOutputSources(data) {
+                outputVideo?.update(data?.video_sources || []);
+                outputAudio?.update(data?.audio_sources || []);
+                node.setDirtyCanvas(true, true);
+            }
+            async function changeOutputVideo() {
+                if (!info || info.browserOnly || configuring) return;
+                const current = revision, track = ++trackRevision;
+                clearTimeout(timer); pendingFrames.clear();
+                geometryRevision++; clearTimeout(geometryTimer);
+                selection.setLabel(""); updateFrames([]);
+                try {
+                    const data = await inspectVideo(widgets.video_source.value);
+                    if (current !== revision || track !== trackRevision) return;
+                    applySourceInfo(data, false);
+                    sync(); loadFrames();
+                } catch (error) {
+                    if (current === revision && track === trackRevision) console.warn("Output video source:", error);
+                }
             }
             function loadFrames(indices = [0, 1]) {
                 if (!info || info.browserOnly) return updateFrames([]);
-                const query = params();
+                const query = resizeParams(widgets, params());
                 query.set("preview_id", `${api.clientId || ""}:${node.id}`);
-                for (const name of ["trim_start", "trim_end", ...CROP_FIELDS, "megapixels", "format"]) {
+                for (const name of ["trim_start", "trim_end"]) {
                     query.set(name, widgets[name]?.value ?? "");
                 }
                 const urls = [];
@@ -245,9 +308,24 @@ app.registerExtension({
                 node.setSize([node.size[0], Math.max(node.size[1], node.computeSize()[1])]);
                 node.setDirtyCanvas(true, true);
             }
+            function previewAudioFailed(message) {
+                if (info?.hls_has_audio && !hlsStarted) streamHls(revision, info.hls);
+                else reportPreviewError(message);
+            }
+            function startDirect() {
+                if (directStarted || !info?.playback) return false;
+                directStarted = true;
+                destroyHls();
+                previewStatus.textContent = info.has_audio === false ? "This source has no audio track." : "";
+                previewAudio.setSource(info.playback_audio || "");
+                player.src = info.playback;
+                return true;
+            }
             async function streamHls(current, url) {
                 if (hlsStarted || !url) return;
                 hlsStarted = true;
+                previewStatus.textContent = "";
+                previewAudio.setSource("");
                 try {
                     const { default: Hls } = await import(api.apiURL("/mnodes/media/hls.js"));
                     if (current !== revision) return;
@@ -266,6 +344,7 @@ app.registerExtension({
                             if (!details.fatal || current !== revision) return;
                             console.warn("HLS preview failed:", details.details, details.response?.code);
                             destroyHls();
+                            if (startDirect()) return;
                             reportPreviewError(sourceInspectionFailed
                                 ? "The video host denied access; browser playback also failed."
                                 : "The browser could not load the HLS stream.");
@@ -274,19 +353,21 @@ app.registerExtension({
                         hls.attachMedia(player);
                     } else if (player.canPlayType("application/vnd.apple.mpegurl")) {
                         player.src = url;
-                    } else {
+                    } else if (!startDirect()) {
                         reportPreviewError("HLS playback is unavailable in this browser.");
                     }
                 } catch (error) {
                     if (current === revision) {
                         console.warn("HLS preview:", error);
-                        reportPreviewError("Could not start the HLS player.");
+                        if (!startDirect()) reportPreviewError("Could not start the HLS player.");
                     }
                 }
             }
             player.addEventListener("error", () => {
                 if (info?.playback && info.hls && player.src === info.playback && !hlsStarted) {
                     streamHls(revision, info.hls);
+                } else if (hlsStarted && !hls && startDirect()) {
+                    return;
                 } else if (player.getAttribute("src") && !hls) {
                     reportPreviewError(sourceInspectionFailed
                         ? "The video host denied access; browser playback also failed."
@@ -295,6 +376,7 @@ app.registerExtension({
             });
             function applySourceInfo(data, resetTrim) {
                 info = data;
+                if (data.has_audio === false) previewStatus.textContent = "This source has no audio track.";
                 const minimum = node.computeSize();
                 node.setSize([node.size[0], Math.max(node.size[1], minimum[1])]);
                 const duration = Number(data.duration);
@@ -318,7 +400,8 @@ app.registerExtension({
             async function identify(value, resetTrim = false) {
                 const current = ++revision;
                 destroyHls();
-                hlsStarted = false;
+                previewAudio.setSource("");
+                hlsStarted = directStarted = false;
                 resetBrowserTrim = resetTrim;
                 sourceInspectionFailed = false;
                 previewStatus.textContent = "";
@@ -326,18 +409,29 @@ app.registerExtension({
                 geometryRevision++; clearTimeout(geometryTimer);
                 requestedSource = value;
                 info = trim = undefined;
+                if (resetTrim || !value) updateOutputSources();
+                else {
+                    outputVideo?.show(false);
+                    outputAudio?.show(false);
+                }
                 startFrame.disabled = endFrame.disabled = true;
                 selection.setLabel(""); updateFrames([]); setSource(value); sync();
                 if (typeof value !== "string" || !value) return;
                 try {
-                    const response = await api.fetchApi("/mnodes/media/video-info?" + params());
-                    const data = await response.json();
-                    if (!response.ok) throw new Error(data.error || "Could not inspect video.");
+                    let data = await inspectVideo(AUTO_SOURCE);
                     if (current !== revision) return;
+                    const chosen = widgets.video_source?.value;
+                    if (data.video_sources?.some(item => item.id === chosen)) {
+                        data = await inspectVideo(chosen);
+                        if (current !== revision) return;
+                    }
+                    updateOutputSources(data);
                     applySourceInfo(data, resetTrim);
-                    if (data.playback) player.src = data.playback;
-                    else if (data.hls) streamHls(current, data.hls);
-                    else if (/^https?:\/\//i.test(value)) reportPreviewError("No browser-playable stream was found.");
+                    if (data.prefer_hls) streamHls(current, data.hls);
+                    else if (!startDirect()) {
+                        if (data.hls) streamHls(current, data.hls);
+                        else if (/^https?:\/\//i.test(value)) reportPreviewError("No browser-playable stream was found.");
+                    }
                     if (trim && player.readyState) player.currentTime = trim.start;
                     sync(); loadFrames();
                 } catch (error) {
@@ -354,8 +448,15 @@ app.registerExtension({
             const callback = source.callback;
             source.callback = function (value) {
                 callback?.apply(this, arguments);
-                identify(value, !configuring && value !== requestedSource);
+                if (!configuring) identify(value, value !== requestedSource);
             };
+            if (widgets.video_source) {
+                const previous = widgets.video_source.callback;
+                widgets.video_source.callback = function () {
+                    previous?.apply(this, arguments);
+                    changeOutputVideo();
+                };
+            }
             const cookieCallback = widgets.cookies_file.callback;
             widgets.cookies_file.callback = function () {
                 cookieCallback?.apply(this, arguments);
@@ -401,6 +502,7 @@ app.registerExtension({
             node.onRemoved = function () {
                 revision++; geometryRevision++;
                 destroyHls();
+                previewAudio.setSource("");
                 clearTimeout(timer); clearTimeout(geometryTimer); updateFrames([]);
                 observer.disconnect(); closeAutocomplete(); closeCookieAutocomplete();
                 player.pause(); player.removeAttribute("src"); player.load();

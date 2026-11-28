@@ -45,7 +45,7 @@ def source_fingerprint(source):
 
 
 def list_media(query, media_kind):
-    if media_kind not in {"video", "audio", "image", "cookies"}:
+    if media_kind not in {"video", "image", "cookies"}:
         return []
     query = query.strip().replace("\\", "/")
     roots = {"input": Path(folder_paths.get_input_directory()).resolve(),
@@ -61,9 +61,7 @@ def list_media(query, media_kind):
     if not parent.is_relative_to(root) or not parent.is_dir():
         return []
     extensions = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
-    if media_kind == "audio":
-        extensions |= {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".aiff", ".aif", ".wma"}
-    elif media_kind == "image":
+    if media_kind == "image":
         extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
     result = []
     for entry in parent.iterdir():

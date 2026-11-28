@@ -12,27 +12,29 @@ import comfy_aimdo.model_vbar
 from comfy.nested_tensor import NestedTensor
 from comfy.patcher_extension import WrappersMP
 from comfy_api.latest import InputImpl, io
-from comfy_extras.nodes_minimax_h3 import video_latent_t
+from comfy_extras.nodes_minimax_h3 import AUDIO_LATENT_FPS
+from comfy_execution.graph_utils import is_link
 import folder_paths
 from safetensors import safe_open
 import torch
 
 from ..media.cache import get_cache
-from ..media.generation import assemble_movie, load_overlap, save_overlap, write_segment
-from ..media.geometry import minimax_crop
-from ..media.windows import read_video_window, source_file, video_info
+from ..media.generation import VideoSegment, assemble_movie, video_segment, write_segment
+from ..media.ingest import file_backed
+from ..media.windows import read_audio_window
 from ..workflow.inputs import release_consumed_media
-from ..workflow.loops import chunk_resources, loop_nodes, release_loop_outputs, repeat_chunk
+from ..workflow.loops import (
+    CHUNK_END, CHUNK_START, active_chunk, chunk_resources, chunk_starts, loop_nodes, release_loop_outputs, repeat_chunk,
+)
 from .diagnostics import MemoryDiagnostics
-from .engine import reference_windows, validate_references
-from .latent import add_guides, compose_latent
-from .nodes import CATEGORY, backed, input_descriptors, references, slots
-from .preview import H3Preview, active_previews
-from .timeline import FPS, Placements, Timeline, chunks
+from .engine import reference_windows
+from .latent import apply_placements
+from .nodes import CATEGORY, backed, input_descriptors, placements_input
+from .timeline import Chunk, FPS, Timeline, chunk_window
 
 
 REFS = (
-    ("ref_images", "ref_image", "image", (io.Image, io.Custom("MN_IMAGE"), io.String), 9),
+    ("ref_images", "ref_image", "image", (io.Image, io.Custom("MN_IMAGE"), io.Video, io.String), 9),
     ("ref_videos", "ref_video", "video", (io.Video, io.Image, io.String), 3),
     ("ref_video_audios", "ref_video_audio", "audio", (io.Audio, io.Custom("MN_AUDIO"), io.Video, io.String), 3),
     ("ref_audios", "ref_audio", "audio", (io.Audio, io.Custom("MN_AUDIO"), io.Video, io.String), 3),
@@ -43,327 +45,267 @@ REFS = (
 class ChunkRun:
     timeline: Timeline
     workspace: object
-    preview: H3Preview
-    canvas_size: tuple[int, int]
-    references: object = None
-    draft: object = None
-    display_size: tuple[int, int] | None = None
-    draft_crop: tuple[int, int, int, int] | None = None
-    plan: tuple = field(init=False)
+    reference_files: dict = field(default_factory=dict)
     diagnostics: MemoryDiagnostics = field(default_factory=MemoryDiagnostics)
-    segments: list = field(default_factory=list)
-
-    def __post_init__(self):
-        self.plan = chunks(self.timeline)
-
-    def end_preview(self):
-        if active_previews.get(self.preview.node) is self.preview.state:
-            self.preview.stop()
-        self.preview.vae = None
+    segments: list[VideoSegment] = field(default_factory=list)
+    previous: object = None
+    written: int = 0
 
 
-@dataclass(frozen=True)
-class ChunkContext:
+@dataclass
+class ChunkIteration:
     run: ChunkRun
-    index: int
     opener: str
-
-    @property
-    def chunk(self):
-        return self.run.plan[self.index]
+    index: int
+    chunk: Chunk | None = None
+    window_node: str | None = None
 
 
 @contextmanager
 def stage(context, name):
-    try:
-        comfy.model_management.throw_exception_if_processing_interrupted()
-        with context.run.diagnostics.stage(name, context.chunk):
-            yield
-    except BaseException:
-        context.run.end_preview()
-        raise
+    comfy.model_management.throw_exception_if_processing_interrupted()
+    with context.run.diagnostics.stage(name, context.chunk):
+        yield
 
 
-def chunk_outputs():
-    return [io.Custom("H3_CHUNK").Output("chunk"), io.Int.Output("width"),
-            io.Int.Output("height"), io.Int.Output("length")]
-
-
-def draft_reference_inputs():
-    return [references(group, prefix, list(types), count) for group, prefix, _, types, count in REFS]
-
-
-def draft_reference_outputs():
-    return [(io.Audio if kind == "audio" else io.Image).Output(f"{prefix}_{i}")
-            for _, prefix, kind, _, count in REFS for i in range(count)]
-
-
-class ChunkStart(io.ComfyNode):
+class H3ChunkStart(io.ComfyNode):
     @classmethod
     def fingerprint_inputs(cls, **kwargs):
+        # The chunk context and generated files belong to one workflow run.
         return float("nan")
 
     @classmethod
-    def start_run(cls, timeline, canvas_size, **media):
+    def define_schema(cls):
+        return io.Schema(node_id=CHUNK_START, display_name="H3 Chunk Start", category=CATEGORY,
+            description="Open the loop and report the first unstitched frame and the previous finished chunk.",
+            # Expanded iterations carry the run as internal state.
+            accept_all_inputs=True, not_idempotent=True, hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+            inputs=[io.Int.Input("frame_count", default=288, min=1),
+                    io.Int.Input("chunk_frames", default=124, min=5, step=17)],
+            outputs=[io.Video.Output("previous_chunk", tooltip="Previously stitched clip. Empty on the first iteration."),
+                     io.Int.Output("start_frame", tooltip="First unstitched frame, counted from 1.")])
+
+    @classmethod
+    def execute(cls, frame_count, chunk_frames, state=None):
         opener = str(cls.hidden.unique_id)
-        prompt = cls.hidden.dynprompt
-        ends = [key for key in prompt.all_node_ids()
-                if prompt.get_node(key)["class_type"] == "MNodesH3ChunkEnd"
-                and prompt.get_node(key)["inputs"].get("chunk") == [opener, 0]]
-        if len(ends) != 1:
-            raise ValueError("Connect this start node to exactly one H3 Chunk End's chunk input.")
         resources = chunk_resources.get()
         if resources is None:
             raise RuntimeError("MNodes did not initialize the workflow's chunk resources.")
-
-        # Keep the workspace leased until all native nodes finish, including on cancellation.
-        workspace = resources.enter_context(get_cache().scratch("h3-generation"))
-        preview = H3Preview(prompt.get_display_node_id(ends[0]))
-        run = ChunkRun(timeline, workspace, preview, canvas_size, **media)
-        preview.start(workspace)
-        resources.callback(run.end_preview)
-        return run, 0
-
-    @classmethod
-    def draft_chunk(cls, frame_count, width, height, chunk_frames, overlap_frames, refs, state):
         if state is None:
-            inputs = input_descriptors(cls)
-            images, videos, video_audios, audios = (slots(refs.get(group), kind, inputs, group)
-                                                     for group, _, kind, _, _ in REFS)
-            sources = SimpleNamespace(images=images, videos=videos, video_audios=video_audios, audios=audios)
-            validate_references(sources)
-            release_consumed_media(cls, media_fields(inputs))
-            timeline = Timeline(frame_count, chunk_frames, overlap_frames)
-            canvas = tuple(max(32, ((side + 16) // 32) * 32) for side in (width, height))
-            state = cls.start_run(timeline, canvas, references=sources)
-
+            prompt = cls.hidden.dynprompt
+            ends = [chunk_starts(prompt, key) for key in prompt.all_node_ids()
+                    if prompt.get_node(key)["class_type"] == CHUNK_END]
+            if [start for start in ends if opener in start] != [{opener}]:
+                raise ValueError("Connect this H3 Chunk Start through the processing graph to exactly one H3 Chunk End.")
+            timeline = Timeline(frame_count, chunk_frames)
+            # Keep the workspace leased until the native graph finishes or is interrupted.
+            workspace = resources.enter_context(get_cache().scratch("h3-generation"))
+            state = ChunkRun(timeline, workspace), 0
         run, index = state
-        context = ChunkContext(run, index, str(cls.hidden.unique_id))
-        current = context.chunk
-        with stage(context, "read reference windows"):
-            windows = reference_windows(run.references, run.timeline, current)
-        return io.NodeOutput(context, *run.canvas_size, current.end - current.start,
-            *[values.get(f"{prefix}_{i}") for (_, prefix, _, _, count), values in zip(REFS, windows)
-              for i in range(count)])
-
-    @classmethod
-    def refinement_chunk(cls, draft, chunk_frames, overlap_frames, longest_side, state):
-        if state is None:
-            if draft is None:
-                raise ValueError("Connect a 24 FPS draft video to H3 Refinement Chunk Start.")
-            if chunk_frames > 124:
-                raise ValueError("The silence latent supports up to 124 frames per IC chunk.")
-            draft = backed(draft, "video", input_descriptors(cls), "draft")
-            info = video_info(draft)
-            if abs(info["fps"] - FPS) > .001:
-                raise ValueError("IC refinement requires a 24 FPS draft.")
-            release_consumed_media(cls, ["draft"])
-            timeline = Timeline(round(info["duration"] * FPS), chunk_frames, overlap_frames)
-            size = (info["width"], info["height"])
-            scale = longest_side / max(size)
-            display = tuple(max(2, round(side * scale / 2) * 2) for side in size)
-            canvas = tuple((side + 31) // 32 * 32 for side in display)
-            state = cls.start_run(timeline, canvas, draft=draft, display_size=display, draft_crop=minimax_crop(*size))
-
-        run, index = state
-        context = ChunkContext(run, index, str(cls.hidden.unique_id))
-        current = context.chunk
-        length = current.end - current.start
-        with stage(context, "read reference windows"):
-            valid = min(length, run.timeline.total_frames - current.start)
-            frames = read_video_window(run.draft, current.start, valid, crop=run.draft_crop)
-            if valid < length:
-                frames = torch.cat((frames, frames[-1:].expand(length - valid, -1, -1, -1)))
-        return io.NodeOutput(context, *run.canvas_size, length, frames)
+        resources.active[opener] = ChunkIteration(run, opener, index)
+        return io.NodeOutput(run.previous, run.written + 1)
 
 
-START_HIDDEN = [io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.prompt, io.Hidden.execution_list]
+def window_references(cls, iteration, refs):
+    prompt, node = cls.hidden.dynprompt, str(cls.hidden.unique_id)
+    inputs = prompt.get_node(node)["inputs"]
+    previous = iteration.run.reference_files
+    current = dict(previous)
+    local = set()
+    consumed = []
+    descriptors = None
+
+    for group, _, kind, _, _ in REFS:
+        for name, source in (refs.get(group) or {}).items():
+            field = f"{group}.{name}"
+            link = inputs.get(field)
+            if source is not None:
+                consumed.append(field)
+            if is_link(link) and iteration.opener in chunk_starts(prompt, link[0]):
+                local.add(name)
+                current[field] = file_backed(source, kind, workspace=iteration.run.workspace,
+                    name=f"ref-{iteration.index:04}-{name}")
+            else:
+                if descriptors is None:
+                    descriptors = input_descriptors(cls)
+                current[field] = previous[field] = backed(source, kind, descriptors, field)
+
+    release_consumed_media(cls, consumed)
+    return current, local
 
 
-class H3DraftChunkStart(ChunkStart):
+class H3ChunkWindow(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        return io.Schema(node_id="MNodesH3DraftChunkStart", display_name="H3 Draft Chunk Start", category=CATEGORY,
-            description="Plan the draft timeline and read the current reference windows for native MiniMax H3 Reference to Video.",
-            # The loop passes its state to the expanded node without exposing a graph socket.
-            accept_all_inputs=True, not_idempotent=True, hidden=START_HIDDEN,
-            inputs=[*draft_reference_inputs(),
-                    io.Int.Input("frame_count", default=288, min=1),
-                    io.Int.Input("width", default=1344, min=32, step=32),
-                    io.Int.Input("height", default=768, min=32, step=32),
-                    io.Int.Input("chunk_frames", default=124, min=22, step=17),
-                    io.Int.Input("overlap_frames", default=22, min=5, step=17)],
-            outputs=[*chunk_outputs(), *draft_reference_outputs()])
+        return io.Schema(node_id="MNodesH3ChunkWindow", display_name="H3 Chunk Window", category=CATEGORY,
+            description="Set a 1-based generation window and split the connected timeline references into that window. "
+                        "References wired from inside the loop begin at the current window.",
+            not_idempotent=True,
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.prompt, io.Hidden.execution_list],
+            inputs=[io.Int.Input("start_frame", force_input=True),
+                    *[io.Autogrow.Input(group, optional=True, template=io.Autogrow.TemplatePrefix(
+                        input=io.MultiType.Input(prefix, types=list(types)), prefix=prefix+"_", min=0, max=count))
+                      for group, prefix, _, types, count in REFS]],
+            outputs=[io.Int.Output("length"),
+                     *[(io.Audio if kind == "audio" else io.Image).Output(f"{prefix}_{i}")
+                       for _, prefix, kind, _, count in REFS for i in range(count)]])
 
     @classmethod
-    def execute(cls, frame_count, width, height, chunk_frames, overlap_frames, state=None, **refs):
-        return cls.draft_chunk(frame_count, width, height, chunk_frames, overlap_frames, refs, state)
+    def execute(cls, start_frame, **refs):
+        iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
+        run = iteration.run
+        if iteration.chunk is not None:
+            raise ValueError("Use one H3 Chunk Window per loop.")
+        current = iteration.chunk = chunk_window(run.timeline, iteration.index, start_frame - 1, run.written)
+        iteration.window_node = str(cls.hidden.unique_id)
+        with stage(iteration, "read reference windows"):
+            files, local = window_references(cls, iteration, refs)
+            del refs
+            groups = {group: {} for group, *_ in REFS}
+            for field, source in sorted(files.items()):
+                group, name = field.split(".", 1)
+                if source is not None:
+                    groups[group][name] = source
+            windows = reference_windows(*groups.values(), chunk=current, local=local)
+        return io.NodeOutput(current.end - current.start, *[
+            values.get(f"{prefix}_{i}") for (_, prefix, _, _, count), values in zip(REFS, windows) for i in range(count)])
 
 
-class H3RefinementChunkStart(ChunkStart):
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(node_id="MNodesH3RefinementChunkStart", display_name="H3 Refinement Chunk Start", category=CATEGORY,
-            description="Read a 24 FPS draft in chunks for IC refinement and provide the output canvas for the latent upscaler.",
-            accept_all_inputs=True, not_idempotent=True, hidden=START_HIDDEN,
-            inputs=[io.Video.Input("draft"),
-                    io.Int.Input("chunk_frames", default=39, min=22, max=124, step=17),
-                    io.Int.Input("overlap_frames", default=5, min=5, max=107, step=17,
-                                 tooltip="Frames shared by successive input windows. Each output frame is saved once."),
-                    io.Int.Input("longest_side", default=1920, min=64, step=2,
-                                 tooltip="Length of the longer side of the refined video, in pixels.")],
-            outputs=[*chunk_outputs(), io.Image.Output("ref_video_0")])
-
-    @classmethod
-    def execute(cls, chunk_frames, overlap_frames, longest_side, draft=None, state=None):
-        return cls.refinement_chunk(draft, chunk_frames, overlap_frames, longest_side, state)
-
-
-class H3ChunkStart(ChunkStart):
-    """Keep saved workflows with the original node ID and socket order usable."""
+class H3ApplyPlacements(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        schema = H3DraftChunkStart.define_schema()
-        schema.node_id = "MNodesH3ChunkStart"
-        schema.display_name = "H3 Chunk Start"
-        schema.description = "Use H3 Draft Chunk Start or H3 Refinement Chunk Start in new workflows."
-        schema.is_deprecated = True
-        schema.inputs.insert(0, io.Video.Input("draft", optional=True))
-        schema.inputs.extend([io.Int.Input("longest_side", default=1920, min=64, step=2, advanced=True),
-                              io.Custom("H3_CHUNK_RUN").Input("state", optional=True, advanced=True)])
-        return schema
+        return io.Schema(node_id="MNodesH3ApplyPlacements", display_name="H3 Apply Placements", category=CATEGORY,
+            description="Apply a timeline placement chain to the current chunk's conditioning and latent.",
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+            inputs=[io.Conditioning.Input("positive"), io.Latent.Input("latent"), placements_input(),
+                    io.Vae.Input("video_vae", optional=True), io.Vae.Input("audio_vae", optional=True)],
+            outputs=[io.Conditioning.Output("positive"), io.Latent.Output("latent")])
 
     @classmethod
-    def execute(cls, frame_count, width, height, chunk_frames, overlap_frames, longest_side,
-                draft=None, state=None, **refs):
-        if draft is None and (state is None or state[0].draft is None):
-            return cls.draft_chunk(frame_count, width, height, chunk_frames, overlap_frames, refs, state)
-        if state is None and any(value is not None for group in refs.values() if group for value in group.values()):
-            raise ValueError("Connect the draft alone for IC refinement; it becomes reference video 0.")
-        result = cls.refinement_chunk(draft, chunk_frames, overlap_frames, longest_side, state)
-        *common, frames = result.result
-        return io.NodeOutput(*common, *[frames if output.id == "ref_video_0" else None
-                                        for output in draft_reference_outputs()])
-
-
-def media_fields(inputs):
-    return [name for name in inputs if name == "draft" or name.startswith("ref_")]
+    def execute(cls, positive, latent, placements=None, video_vae=None, audio_vae=None):
+        if not placements:
+            return io.NodeOutput(positive, latent)
+        iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
+        with stage(iteration, "apply placements"):
+            video = latent["samples"].unbind()[0]
+            config = SimpleNamespace(video_vae=video_vae, audio_vae=audio_vae,
+                                     width=video.shape[-1] * 16, height=video.shape[-2] * 16)
+            positive, latent = apply_placements(config, iteration.chunk, placements, positive, latent)
+        return io.NodeOutput(positive, latent)
 
 
 class H3ChunkLatent(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id="MNodesH3ChunkLatent", display_name="H3 Chunk Latent", category=CATEGORY,
-            description="Apply placements and the previous overlap. For IC refinement, reuse the native node's encoded draft as the upscaler input. Enables the Chunk End preview during native sampling.",
-            inputs=[io.Custom("H3_CHUNK").Input("chunk"), io.Conditioning.Input("positive"), io.Model.Input("model"),
-                    io.Latent.Input("latent", optional=True), io.Vae.Input("video_vae", optional=True),
-                    io.Vae.Input("audio_vae", optional=True), io.Custom("H3_PLACEMENTS").Input("placements", optional=True)],
-            outputs=[io.Conditioning.Output("positive"), io.Latent.Output("latent"), io.Model.Output("model")])
+            description="Prepare the encoded draft and protected audio latent for IC refinement.",
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+            inputs=[io.Conditioning.Input("positive"), io.Model.Input("model")],
+            outputs=[io.Latent.Output("latent"), io.Model.Output("model")])
 
     @classmethod
-    def execute(cls, chunk, positive, model, latent=None, video_vae=None, audio_vae=None, placements=None):
-        run = chunk.run
-        with stage(chunk, "prepare chunk latent"):
-            if run.draft is not None:
-                # The same native Ref2VA encoding conditions the model and seeds the upscale.
-                reference = positive[0][1]["minimax_refs"][0]["latent"]
-                path = folder_paths.get_full_path_or_raise("model_patches", "minimax-h3/silence_audio_124f.safetensors")
-                with safe_open(path, framework="pt", device="cpu") as file:
-                    audio = file.get_tensor("audio_latents")
-                length = round((chunk.chunk.end - chunk.chunk.start) * 40 / FPS)
-                audio = audio[..., :length].transpose(0, 1).unsqueeze(0).to(reference).contiguous()
-                latent = {"samples": NestedTensor((reference, audio))}
-            else:
-                if latent is None:
-                    raise ValueError("Connect the latent output from native MiniMax H3 Reference to Video.")
-                placements = placements or Placements()
-                # Use the actual native canvas when interpreting placements.
-                video = latent["samples"].unbind()[0]
-                config = SimpleNamespace(video_vae=video_vae, audio_vae=audio_vae,
-                                 width=video.shape[-1] * 16, height=video.shape[-2] * 16)
-                previous = load_overlap(run.workspace) if chunk.index else None
-                latent = compose_latent(config, chunk.chunk, placements, latent, previous)
-                positive = add_guides(config, chunk.chunk, placements, positive, latent, previous)
-        return io.NodeOutput(positive, latent, preview_model(model, chunk))
+    def execute(cls, positive, model):
+        iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
+        with stage(iteration, "prepare refinement latent"):
+            frames = iteration.chunk.end - iteration.chunk.start
+            if frames > 124:
+                raise ValueError("Set chunk_frames to 124 or less for H3 refinement.")
+            references = positive[0][1].get("minimax_refs", ())
+            reference = next((item["latent"] for item in references if item["kind"] in ("video", "video_audio")), None)
+            if reference is None:
+                raise ValueError("Connect the draft window to the first video reference on MiniMax H3 Reference to Video.")
+            path = folder_paths.get_full_path_or_raise("model_patches", "minimax-h3/silence_audio_124f.safetensors")
+            with safe_open(path, framework="pt", device="cpu") as file:
+                audio = file.get_tensor("audio_latents")
+            length = round(frames * AUDIO_LATENT_FPS / FPS)
+            audio = audio[..., :length].transpose(0, 1).unsqueeze(0).to(reference).contiguous()
+            latent = {"samples": NestedTensor((reference, audio))}
+        return io.NodeOutput(latent, refinement_model(model, iteration))
 
 
-def preview_model(model, chunk):
+def refinement_model(model, chunk):
     def sample(executor, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes):
-        if chunk.run.draft is not None:
-            # The native latent upscaler drops masks. Protect only the audio rows of the native sampler's packed input.
-            split = prod(latent_shapes[0][1:])
-            # ComfyUI moves the latent after this hook but expects the mask on the sampling device already.
-            denoise_mask = latent_image.new_ones(latent_image.shape, device=model.load_device, dtype=torch.float32)
-            denoise_mask[..., split:] = 0
-        elif seed is not None:
-            seed = (seed + chunk.index) % (1 << 64)
+        # The native upscaler drops masks. Protect the audio in the packed input.
+        split = prod(latent_shapes[0][1:])
+        denoise_mask = latent_image.new_ones(latent_image.shape, device=model.load_device, dtype=torch.float32)
+        denoise_mask[..., split:] = 0
 
-        def update(step, x0, x, steps):
-            if callback is not None:
-                callback(step, x0, x, steps)
-            chunk.run.preview.draft(model, x0, latent_shapes, chunk.chunk, step, steps)
-
-        with stage(chunk, "sampling and draft preview"):
-            return executor(noise, latent_image, sampler, sigmas, denoise_mask, update, disable_pbar, seed,
+        with stage(chunk, "sampling refinement"):
+            return executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed,
                             latent_shapes=latent_shapes)
 
     patched = model.clone()
-    patched.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, "mnodes.h3.preview", sample)
+    patched.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, "mnodes.h3.refinement", sample)
     return patched
+
+
+class H3WriteChunkVideo(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="MNodesH3WriteChunkVideo", display_name="H3 Write Chunk Video", category=CATEGORY,
+            description="Write the decoded chunk to a run-only file so Trim Video can select frames without copying them.",
+            not_idempotent=True,
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+            inputs=[io.Image.Input("images"),
+                    io.MultiType.Input("audio", types=[io.Audio, io.Custom("MN_AUDIO")], optional=True,
+                        tooltip="Decoded AUDIO for this chunk, or file-backed MN_AUDIO from the whole timeline.")],
+            outputs=[io.Video.Output("chunk")])
+
+    @classmethod
+    def execute(cls, images, audio=None):
+        iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
+        run, current = iteration.run, iteration.chunk
+        if current is None:
+            raise ValueError("Connect H3 Chunk Window to the generation path before writing the chunk.")
+        count = current.emit_end - current.start
+        with stage(iteration, "write chunk video"):
+            if len(images) < count:
+                raise ValueError("Video VAE decoded fewer frames than the chunk requires.")
+            images = images[:count]
+            if audio is not None and not isinstance(audio, dict):
+                audio = read_audio_window(audio, current.start, count)
+            path = run.workspace / f"chunk-{current.index:04}.mkv"
+            write_segment(path, images, audio)
+        return io.NodeOutput(InputImpl.VideoFromFile(str(path), duration=count / FPS))
 
 
 class H3ChunkEnd(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id="MNodesH3ChunkEnd", display_name="H3 Chunk End", category=CATEGORY,
-            description="Save the decoded chunk, show the preview, and repeat the graph between Chunk Start and Chunk End. Outputs the assembled video.",
-            has_intermediate_output=True, enable_expand=True, not_idempotent=True,
+            description="Stitch the supplied file-backed chunk and return it as previous_chunk on the next iteration.",
+            enable_expand=True, not_idempotent=True,
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.execution_list],
-            inputs=[io.Custom("H3_CHUNK").Input("chunk"), io.Image.Input("images"),
-                    io.Latent.Input("samples", optional=True, tooltip="Connect the sampled latent to carry the protected overlap into the next draft chunk."),
-                    io.Audio.Input("audio", optional=True)],
-            outputs=[io.Video.Output("video")])
+            inputs=[io.Video.Input("chunk")], outputs=[io.Video.Output("video")])
 
     @classmethod
-    def execute(cls, chunk, images, samples=None, audio=None):
-        run = chunk.run
-        more = chunk.index + 1 < len(run.plan)
-        with stage(chunk, "save and preview chunk"):
-            if more and run.draft is None:
-                if samples is None:
-                    raise ValueError("Connect the native sampler output to Chunk End to continue the protected overlap.")
-                tail = samples["samples"].unbind()[0]
-                save_overlap(run.workspace, tail[:, :, -video_latent_t(run.timeline.overlap_frames):])
-                del tail
-            if run.draft is not None:
-                width, height = run.display_size
-                left, top = (images.shape[2] - width) // 2, (images.shape[1] - height) // 2
-                images = images[:, top:top+height, left:left+width]
-            path = run.workspace / f"chunk-{chunk.index:04}.mkv"
-            write_segment(path, images, audio, chunk.chunk)
-            run.segments.append(path)
-            run.preview.append(path, chunk.chunk)
-        del images, samples, audio
+    def execute(cls, chunk):
         end = str(cls.hidden.unique_id)
         prompt = cls.hidden.dynprompt
-        contained = loop_nodes(prompt, chunk.opener, end)
+        iteration = active_chunk(prompt, end)
+        run, current = iteration.run, iteration.chunk
+        contained = loop_nodes(prompt, iteration.opener, end)
+        with stage(iteration, "record movie segment"):
+            segment = video_segment(chunk, run.timeline.total_frames - run.written)
+            run.segments.append(segment)
+            run.written += segment.count
+            run.previous = chunk
+            more = run.written < run.timeline.total_frames
+        chunk_resources.get().active.pop(iteration.opener)
         release_loop_outputs(cls, contained - {end})
-        run.diagnostics.record("chunk tensors released", chunk.chunk)
+        run.diagnostics.record("chunk tensors released", current)
         if more:
             if comfy.memory_management.aimdo_enabled:
                 comfy.model_prefetch.cleanup_prefetch_queues()
                 comfy.model_management.reset_cast_buffers()
                 comfy_aimdo.model_vbar.vbars_reset_watermark_limits()
-            once_inputs = media_fields(prompt.get_node(chunk.opener)["inputs"])
-            graph, output = repeat_chunk(prompt, chunk.opener, end, run, chunk.index + 1, once_inputs)
+            captured = {iteration.window_node: run.reference_files}
+            graph, output = repeat_chunk(prompt, iteration.opener, end, run, iteration.index + 1, contained, captured)
             return io.NodeOutput(output, expand=graph)
-        with stage(chunk, "assemble movie"):
-            audio_source, offset, _ = source_file(run.draft) if run.draft is not None else (None, 0, 0)
-            output = assemble_movie(run.workspace, run.segments, run.timeline.total_frames,
-                                    audio_source=audio_source, audio_offset=offset)
-            run.preview.finish(output, run.timeline.total_frames)
-            run.preview.vae = None
-        return io.NodeOutput(InputImpl.VideoFromFile(str(output)), ui={"h3_preview": [run.preview.state]})
+        with stage(iteration, "assemble movie"):
+            output = assemble_movie(run.workspace, run.segments)
+        return io.NodeOutput(InputImpl.VideoFromFile(str(output)))
 
 
-NODES = [H3DraftChunkStart, H3RefinementChunkStart, H3ChunkLatent, H3ChunkEnd, H3ChunkStart]
+NODES = [H3ChunkStart, H3ChunkWindow, H3ChunkLatent,
+         H3ApplyPlacements, H3WriteChunkVideo, H3ChunkEnd]

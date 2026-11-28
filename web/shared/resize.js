@@ -1,4 +1,5 @@
 import { api } from "/scripts/api.js";
+import { CROP_FIELDS } from "./crop_selection.js";
 
 export function normalizeResizeWidgets(widgets) {
     if (widgets.megapixels && (widgets.megapixels.value == null || widgets.megapixels.value === "")) {
@@ -9,13 +10,12 @@ export function normalizeResizeWidgets(widgets) {
     }
 }
 
-export function resizeParams(widgets) {
+export function resizeParams(widgets, query = new URLSearchParams()) {
     normalizeResizeWidgets(widgets);
-    const values = new URLSearchParams();
-    for (const name of ["crop_x", "crop_y", "crop_width", "crop_height", "megapixels", "format"]) {
-        if (widgets[name]) values.set(name, String(widgets[name].value));
+    for (const name of [...CROP_FIELDS, "megapixels", "format"]) {
+        if (widgets[name]) query.set(name, String(widgets[name].value));
     }
-    return values;
+    return query;
 }
 
 export async function getResizeGeometry(kind, width, height, widgets) {

@@ -13,7 +13,7 @@ from .paths import resolve_media
 from .types import MediaRef
 
 
-def image_source(source):
+def image_source(source, *, target=None):
     if isinstance(source, MediaRef):
         if source.kind != "image":
             raise ValueError("Expected an image reference.")
@@ -23,11 +23,15 @@ def image_source(source):
             raise ValueError("Image input must contain one RGB or RGBA image.")
         image = source[0].detach().to(device="cpu", dtype=torch.float32).clamp(0, 1)
         pixels = (image.numpy() * 255).round().astype(np.uint8)
-        key = hashlib.sha256(pixels.tobytes() + repr(pixels.shape).encode()).hexdigest()
-        return get_cache().build("ingest-image", ".png",
-            lambda target, workspace: run_ffmpeg(["-f", "rawvideo", "-pix_fmt", "rgba" if pixels.shape[-1] == 4 else "rgb24",
+        def write(target, _workspace=None):
+            run_ffmpeg(["-f", "rawvideo", "-pix_fmt", "rgba" if pixels.shape[-1] == 4 else "rgb24",
                 "-s", f"{pixels.shape[1]}x{pixels.shape[0]}", "-i", "pipe:0", "-frames:v", "1", target],
-                input_data=pixels.tobytes()), content=key)
+                input_data=pixels.tobytes())
+        if target is not None:
+            write(target)
+            return target
+        key = hashlib.sha256(pixels.tobytes() + repr(pixels.shape).encode()).hexdigest()
+        return get_cache().build("ingest-image", ".png", write, content=key)
     return resolve_media(source)
 
 
@@ -69,8 +73,3 @@ def image_pixels(path, grayscale=False):
     width, height = int(fields[b"WIDTH"]), int(fields[b"HEIGHT"])
     shape = (height, width) if grayscale else (height, width, 3)
     return np.frombuffer(pixels, dtype=">u2" if grayscale else "u1").reshape(shape).astype(np.float32) / (65535 if grayscale else 255)
-
-
-def image_tensor(path):
-    pixels = image_pixels(path)
-    return torch.from_numpy(pixels).unsqueeze(0), pixels.shape[1], pixels.shape[0]

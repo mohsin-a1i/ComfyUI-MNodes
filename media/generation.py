@@ -1,26 +1,33 @@
 """Run-only generation files and movie assembly in input/cache; no reusable cache entries."""
 
+from dataclasses import dataclass
 from fractions import Fraction
 import os
 from pathlib import Path
 
 import av
 import numpy as np
-from safetensors.torch import load_file, save_file
 import torch
 
 from .ffmpeg import run_ffmpeg
+from .windows import source_file, video_info
 
 
-def save_overlap(workspace, video):
-    target = workspace / "overlap.safetensors"
-    pending = workspace / "overlap.pending"
-    save_file({"video": video.detach().cpu().contiguous().clone()}, str(pending))
-    os.replace(pending, target)
+@dataclass(frozen=True)
+class VideoSegment:
+    path: Path
+    first: int
+    count: int
 
 
-def load_overlap(workspace):
-    return load_file(str(workspace / "overlap.safetensors"))["video"]
+def video_segment(video, limit, fps=24):
+    path, offset, duration = source_file(video)
+    if not duration:
+        duration = video_info(video)["duration"]
+    first, count = round(offset * fps), min(round(duration * fps), limit)
+    if first < 0 or count < 1:
+        raise ValueError("The selected video must contain at least one frame.")
+    return VideoSegment(path, first, count)
 
 
 def write_preview(target, images):
@@ -39,20 +46,19 @@ def write_preview(target, images):
     os.replace(pending, target)
 
 
-def preview_segment(source, target):
-    run_ffmpeg(["-i", source, "-vf", "scale='min(640,iw)':-2", "-c:v", "libx264",
+def preview_segment(source, target, skip, count, fps):
+    end = skip + count
+    video = f"trim=start_frame={skip}:end_frame={end},setpts=N/({fps}*TB),scale='min(640,iw)':-2"
+    audio = f"atrim=start={skip / fps}:end={end / fps},asetpts=N/SR/TB"
+    run_ffmpeg(["-i", source, "-vf", video, "-af", audio, "-c:v", "libx264",
                 "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-c:a", "aac",
                 "-movflags", "+faststart", target])
 
 
-def write_segment(target, images, audio, chunk, fps=24):
-    first = chunk.emit_start - chunk.start
-    count = chunk.emit_end - chunk.emit_start
+def write_segment(target, images, audio, fps=24):
+    count = len(images)
     rate = int(audio["sample_rate"]) if audio is not None else 0
-    audio_first = round(chunk.emit_start * rate / fps) - round(chunk.start * rate / fps)
-    audio_count = round(chunk.emit_end * rate / fps) - round(chunk.emit_start * rate / fps)
-    if images.shape[0] < first + count:
-        raise ValueError("Video VAE decoded fewer frames than the chunk requires.")
+    audio_count = round(count * rate / fps)
     with av.open(str(target), "w", format="matroska") as container:
         video = container.add_stream("ffv1", rate=Fraction(fps))
         video.width, video.height = images.shape[2], images.shape[1]
@@ -64,7 +70,7 @@ def write_segment(target, images, audio, chunk, fps=24):
         vi = ai = 0
         while vi < count or ai < audio_count:
             if vi < count and (ai >= audio_count or vi * rate <= ai * fps):
-                pixels = images[first+vi, ..., :3].detach().cpu().float().clamp(0, 1)
+                pixels = images[vi, ..., :3].detach().cpu().float().clamp(0, 1)
                 pixels = (pixels.numpy() * 65535).round().astype(np.uint16)
                 frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
                 frame.pts, frame.time_base = vi, Fraction(1, fps)
@@ -73,7 +79,7 @@ def write_segment(target, images, audio, chunk, fps=24):
             else:
                 length = min(4096, audio_count-ai)
                 samples = torch.zeros(wave.shape[0], length)
-                piece = wave[:, audio_first+ai:audio_first+ai+length].detach().cpu().float()
+                piece = wave[:, ai:ai+length].detach().cpu().float()
                 samples[:, :piece.shape[-1]] = piece
                 frame = av.AudioFrame.from_ndarray(samples.T.contiguous().view(1, -1).numpy(), format="flt", layout=sound.layout.name)
                 frame.sample_rate, frame.pts, frame.time_base = rate, ai, Fraction(1, rate)
@@ -85,17 +91,56 @@ def write_segment(target, images, audio, chunk, fps=24):
             container.mux(sound.encode(None))
 
 
-def assemble_movie(workspace, segments, total_frames, fps=24, audio_source=None, audio_offset=0):
-    manifest = workspace / "concat.txt"
-    manifest.write_text("ffconcat version 1.0\n" + "".join(
-        "file '" + Path(path).as_posix().replace("'", "'\\''") + "'\n" for path in segments), encoding="utf-8")
-    pending = workspace / "movie.mp4"
-    audio = ["-c:a", "aac"]
-    if audio_source is not None:
-        seek = ["-ss", str(audio_offset)] if audio_offset else []
-        audio = [*seek, "-i", audio_source, "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "copy"]
-    run_ffmpeg(["-f", "concat", "-safe", "0", "-i", manifest, *audio,
-                "-frames:v", total_frames, "-t", str(total_frames / fps),
-                "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart", pending])
-    return pending
+def assemble_movie(workspace, segments, fps=24):
+    """Stitch file-backed selections one decoded frame or audio packet at a time."""
+    output = workspace / "movie.mp4"
+    with av.open(str(segments[0].path)) as first, av.open(str(output), "w", options={"movflags": "+faststart"}) as target:
+        source_video = first.streams.video[0]
+        video = target.add_stream("libx264", rate=Fraction(fps), options={"crf": "18"})
+        video.width, video.height = source_video.width, source_video.height
+        video.pix_fmt = "yuv420p"
+        audio = None
+        if first.streams.audio:
+            source_audio = first.streams.audio[0]
+            audio = target.add_stream("aac", rate=source_audio.rate)
+            audio.layout = av.AudioLayout(f"{source_audio.channels}c")
+        written = 0
+        for segment in segments:
+            first_frame, count = segment.first, segment.count
+            with av.open(str(segment.path)) as source:
+                streams = [source.streams.video[0]]
+                if audio is not None:
+                    streams.append(source.streams.audio[0])
+                frame_index = sample_index = 0
+                end_frame = first_frame + count
+                if audio is not None:
+                    audio_first = round(first_frame * audio.rate / fps)
+                    audio_output = round(written * audio.rate / fps)
+                    audio_end = audio_first + round((written + count) * audio.rate / fps) - audio_output
+                for frame in source.decode(*streams):
+                    if isinstance(frame, av.VideoFrame):
+                        if first_frame <= frame_index < end_frame:
+                            frame.pts = written + frame_index - first_frame
+                            frame.time_base = Fraction(1, fps)
+                            target.mux(video.encode(frame))
+                        frame_index += 1
+                    else:
+                        # The selected interval may start or end inside a PCM packet.
+                        start = max(0, audio_first - sample_index)
+                        end = min(frame.samples, audio_end - sample_index)
+                        if start < end:
+                            channels = len(frame.layout.channels)
+                            samples = frame.to_ndarray()[:, start * channels:end * channels].reshape(-1, channels).T.copy()
+                            piece = av.AudioFrame.from_ndarray(samples, format="fltp", layout=audio.layout.name)
+                            piece.sample_rate = audio.rate
+                            piece.pts = audio_output + sample_index + start - audio_first
+                            piece.time_base = Fraction(1, audio.rate)
+                            target.mux(audio.encode(piece))
+                        sample_index += frame.samples
+                    if frame_index >= end_frame and (audio is None or sample_index >= audio_end):
+                        break
+            written += count
+        target.mux(video.encode(None))
+        if audio is not None:
+            target.mux(audio.encode(None))
+    return output

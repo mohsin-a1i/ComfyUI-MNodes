@@ -7,14 +7,15 @@ import types
 from unittest.mock import patch
 
 from support import MediaTestCase
+import av
 from PIL import Image, ImageOps
 import torch
 
-from mnodes_test.media.audio import audio_file, audio_info, audio_waveform
 from mnodes_test.media.cache import get_cache
+from mnodes_test.media.downloads import _preview_options, download_video, inspect_url
 from mnodes_test.media.ffmpeg import run_ffmpeg
-from mnodes_test.media.image import image_info, image_source, image_tensor, prepare_image
-from mnodes_test.media.ingest import ingest_audio, ingest_video
+from mnodes_test.media.image import image_info, image_pixels, image_source, prepare_image
+from mnodes_test.media.ingest import ingest_video
 from mnodes_test.media.video import inspect_source, output_frame_file, prepare_video, video_details
 from mnodes_test.video.nodes import MNodesLoadVideo
 from mnodes_test.image.nodes import MNodesLoadImage
@@ -22,6 +23,79 @@ from mnodes_test.workflow.cache import WorkflowCache
 
 
 class LoaderTests(MediaTestCase):
+    def test_remote_preview_prefers_audible_formats(self):
+        source = "https://example.com/watch"
+        video = {"url": "https://cdn.example.com/video.mp4", "protocol": "https", "height": 720,
+                 "ext": "mp4", "vcodec": "avc1", "acodec": "none"}
+        audio = {"url": "https://cdn.example.com/audio.m4a", "protocol": "https", "ext": "m4a",
+                 "vcodec": "none", "acodec": "mp4a.40.2"}
+        muxed = {**video, "height": 360, "url": "https://cdn.example.com/combined.mp4", "acodec": "mp4a.40.2"}
+        hls = {**video, "protocol": "m3u8_native", "url": "https://cdn.example.com/video.m3u8",
+               "manifest_url": "https://cdn.example.com/master.m3u8"}
+        hls_audio = {**audio, "protocol": "m3u8_native", "acodec": None, "manifest_url": hls["manifest_url"]}
+
+        split = _preview_options(source, {"formats": [audio, hls_audio]}, [video, muxed, hls])
+        self.assertEqual((split["playback"], split["playback_audio"]), (video["url"], audio["url"]))
+        self.assertFalse(split["prefer_hls"])
+        combined = _preview_options(source, {}, [video, muxed])
+        self.assertEqual(combined["playback"], muxed["url"])
+        self.assertNotIn("playback_audio", combined)
+        adaptive = _preview_options(source, {"formats": [hls_audio]}, [video, hls])
+        self.assertTrue(adaptive["prefer_hls"])
+        self.assertEqual(adaptive["hls"], hls["manifest_url"])
+        self.assertFalse(_preview_options(source, {}, [video])["has_audio"])
+
+    def test_remote_output_choices_keep_the_playback_priority(self):
+        source = "https://example.com/watch"
+        low = {"format_id": "720", "url": "https://example.com/720.mp4", "protocol": "https",
+               "width": 1280, "height": 720, "fps": 30, "ext": "mp4", "vcodec": "avc1", "acodec": "none"}
+        high = {**low, "format_id": "1080", "url": "https://example.com/1080.mp4", "width": 1920, "height": 1080}
+        audio = {"format_id": "en", "url": "https://example.com/en.m4a", "protocol": "https",
+                 "language": "en", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "abr": 128}
+        other_audio = {**audio, "format_id": "fr", "url": "https://example.com/fr.m4a", "language": "fr", "abr": 64}
+        result = types.SimpleNamespace(returncode=0, stdout=json.dumps(
+            {"duration": 4, "formats": [low, high, audio, other_audio]}))
+        with patch("mnodes_test.media.downloads._info", {}), patch(
+                "mnodes_test.media.downloads.subprocess.run", return_value=result), patch(
+                "mnodes_test.media.downloads._binary", return_value="yt-dlp"):
+            default = inspect_url(source)
+            chosen = inspect_url(source, video_source="720")
+            self.assertEqual((default["path"], chosen["path"]), (high["url"], low["url"]))
+            self.assertEqual(default["playback"], chosen["playback"])
+            self.assertEqual(chosen["playback_audio"], audio["url"])
+            self.assertEqual([item["id"] for item in chosen["audio_sources"]], ["en", "fr"])
+            with patch("mnodes_test.media.downloads.run_ffmpeg", side_effect=lambda args: args[-1].write_bytes(b"clip")) as run:
+                download_video(source, 1, 2, video_source="720", audio_source="fr")
+            args = run.call_args.args[0]
+            self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "-i"], [low["url"], other_audio["url"]])
+            self.assertIn("1:a:0", args)
+            with self.assertRaisesRegex(ValueError, "selected video source"):
+                inspect_url(source, video_source="missing")
+
+    def test_local_multitrack_outputs_follow_native_combo_choices(self):
+        source = self.root / "input/tracks.mkv"
+        run_ffmpeg(["-f", "lavfi", "-i", "color=red:size=32x32:rate=24:duration=1",
+                    "-f", "lavfi", "-i", "color=blue:size=64x32:rate=24:duration=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000:duration=1",
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=16000:duration=1",
+                    "-map", "0:v", "-map", "1:v", "-map", "2:a", "-map", "3:a",
+                    "-metadata:s:a:1", "language=fra", "-c:v", "ffv1", "-c:a", "flac", source])
+        info = inspect_source(source)
+        self.assertEqual([item["id"] for item in info["video_sources"]], ["0", "1"])
+        self.assertIn("fra", info["audio_sources"][1]["label"])
+        default = MNodesLoadVideo.execute(str(source), 0, 1, 0, 0, 1, 1)
+        result = MNodesLoadVideo.execute(str(source), 0, 1, 0, 0, 1, 1, video_source="1", audio_source="1")
+        self.assertEqual((default[5], result[5]), (32, 64))
+        with av.open(result[1].path) as clip:
+            self.assertEqual(len(clip.streams.video), 1)
+            self.assertEqual([stream.sample_rate for stream in clip.streams.audio], [16000])
+        for last in (False, True):
+            preview = output_frame_file(source, 0, 1, (0, 0, 1, 1), end_frame=last, video_source="1")
+            self.assertEqual(preview, Path(result[2 + last].path))
+            with Image.open(preview) as image:
+                red, _, blue = image.getpixel((0, 0))
+                self.assertGreater(blue, red)
+
     def test_last_frame_matches_formatted_video_after_tail_seek(self):
         source = self.root / "input/source.mp4"
         frames = torch.arange(240).view(240, 1, 1, 1).expand(240, 32, 64, 3).float() / 240
@@ -34,18 +108,6 @@ class LoaderTests(MediaTestCase):
                     actual = output_frame_file(clip, 0, None, (0, 0, 1, 1), end_frame=last)
                     with Image.open(preview) as a, Image.open(actual) as b:
                         self.assertEqual(a.tobytes(), b.tobytes())
-
-    def test_audio_playback_and_full_output_share_one_file(self):
-        wave = {"waveform": torch.zeros(1, 1, 8000), "sample_rate": 8000}
-        original = ingest_audio(wave)
-        self.assertEqual(audio_file(original), original)
-        source = self.root / "input/source.mka"
-        run_ffmpeg(["-i", original, "-c", "copy", source])
-        playback = audio_file(source)
-        self.assertEqual(audio_file(source, 0, audio_info(source)["duration"]), playback)
-        entries = json.loads(get_cache().index_path.read_text())["entries"]
-        self.assertEqual(len(audio_waveform(source)), 512)
-        self.assertEqual(json.loads(get_cache().index_path.read_text())["entries"], entries)
 
     def test_equivalent_image_crops_share_one_file(self):
         source = self.root / "input/source.png"
@@ -95,11 +157,12 @@ class LoaderTests(MediaTestCase):
                 colors.save(source, exif=exif, quality=100, subsampling=0)
                 with Image.open(source) as original:
                     expected = ImageOps.exif_transpose(original).convert("RGB")
-                    actual, width, height = image_tensor(source)
+                    actual = torch.from_numpy(image_pixels(source))
+                    height, width = actual.shape[:2]
                     self.assertEqual((width, height), expected.size)
                     self.assertEqual(image_info(source), {"width": width, "height": height})
                     pixels = torch.frombuffer(bytearray(expected.tobytes()), dtype=torch.uint8).reshape(height, width, 3)
-                    self.assertLessEqual((actual[0] * 255 - pixels).abs().max().item(), 2)
+                    self.assertLessEqual((actual * 255 - pixels).abs().max().item(), 2)
 
     def test_preflight_keeps_only_the_crop_requested_by_the_incoming_workflow(self):
         source = self.root / "input/source.png"
