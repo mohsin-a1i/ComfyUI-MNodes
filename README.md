@@ -16,6 +16,7 @@ Requires a current ComfyUI with the V3 node API and native MiniMax H3 nodes. The
 | --- | --- | --- |
 | MNodes Load Video | Load a local video, URL, native VIDEO, or IMAGE batch; trim, crop, and format | VIDEO, MN_AUDIO, first/last MN_IMAGE, frame_count, width, height |
 | MNodes Load Image | Load or paste/upload an image; crop and format | MN_IMAGE, width, height |
+| MNodes Image to Tensor | Decode a file-backed image or video frame for a native ComfyUI node | IMAGE |
 | H3 Place Video | Put video on the generation timeline | H3_PLACEMENTS |
 | H3 Place Image | Place an image or the first frame of a file-backed video selection | H3_PLACEMENTS |
 | H3 Place Audio | Put audio on the timeline | H3_PLACEMENTS |
@@ -23,11 +24,10 @@ Requires a current ComfyUI with the V3 node API and native MiniMax H3 nodes. The
 | H3 Chunk Start | Open the loop and read the current reference windows | Previous clip, first sampled frame, sampling length, IMAGE/AUDIO references |
 | MNodes Trim Video | Select a range from a local file-backed video | File-backed VIDEO clip |
 | H3 Apply Placements | Apply a placement chain to the current chunk | CONDITIONING and LATENT |
-| H3 Chunk Latent | Prepare the IC upscale input and protect audio during sampling | LATENT, MODEL |
+| H3 Chunk Latent | Prepare the upscale input and protect audio during sampling | LATENT, MODEL |
 | H3 Write Chunk Video | Save one decoded chunk for trimming and reuse in the loop | File-backed VIDEO |
 | H3 TinyVAE Preview | Enable CPU TinyVAE playback during sampling | CONDITIONING |
 | H3 Chunk End | Preview and stitch each clip, then hand references to the next chunk | Assembled VIDEO |
-| H3 HyperFlow Model Patch | Apply the Open-H3 IC adapters and schedule | MODEL, SIGMAS |
 
 Use `input/...` or `output/...` filenames in source fields. Image uploads go to `input/image`. Source and cookie fields offer autocomplete. Load Video also accepts HTTP(S) URLs and an optional Netscape cookie file.
 
@@ -53,6 +53,8 @@ Placements center-crop source dimensions down to multiples of 32. Outpainting pa
 
 ## Generation
 
+**Image editing** (`image-minimax`). Load or paste an image into **MNodes Load Image** and describe the edit in **MiniMax H3 Image Conditioning**, referring to the source as `<Picture 1>`. **MNodes Image to Tensor** supplies the reference pixels. The loader defaults to 1 megapixel and aligns the output canvas to the MiniMax grid.
+
 **Draft workflow** (`video-minimax`). Set width and height directly on MiniMax H3 Reference to Video. Native model and LoRA loaders feed Ref2VA, SamplerCustom, and the VAE decoders. H3 Chunk End returns the assembled 24 FPS video to native Save Video.
 
 
@@ -62,9 +64,9 @@ Placements center-crop source dimensions down to multiples of 32. Outpainting pa
 
 **Apply timeline placements.** Chain the Place nodes into **H3 Apply Placements** after native Ref2VA. Their inputs can come from loaders or an interim video selection. Placement starts are 1-based on the entire movie. Each iteration reads the portion that intersects its window.
 
-**Refinement workflow** (`video-minimax-refinement`). Select the saved draft in **MNodes Load Video**. Its frame count drives H3 Chunk Start and its audio feeds H3 Write Chunk Video. Set the target dimensions on native **MiniMax H3 Latent Upscale With Model**.
+**Refinement workflow** (`video-minimax-refinement`). Select the saved draft in **MNodes Load Video**. Its frame count drives H3 Chunk Start and its audio feeds H3 Write Chunk Video. Set the target dimensions on native **MiniMax H3 Latent Upscale With Model**. The saved graph loads the Dasiwa v5xs pruned INT8 ConvRot Ref2VA checkpoint and applies native H3 sigma shift and 12 steps at 0.30 denoise to the upscaled draft. Set denoise in **Basic Scheduler** to control how much the model redraws. H3 Chunk Latent uses `models/model_patches/minimax-h3/silence_audio_124f.safetensors` to keep the audio latent silent while sampling.
 
-**Live preview.** Both workflows show playback on **H3 Chunk End**. **H3 TinyVAE Preview** adds in-progress drafts using `models/vae_approx/taeh3.safetensors`. Bypass the TinyVAE node to show completed clips only.
+**Live preview.** Both video workflows show completed clips on **H3 Chunk End**. The draft also uses **H3 TinyVAE Preview** for in-progress playback through `models/vae_approx/taeh3.safetensors`. Refinement uses DynamicVRAM with completed-clip playback.
 
 **Partial export.** If the prompt ends early after Chunk End has accepted at least one clip, it stitches those clips into `output/video/MNodes-partial_*.mp4` and shows the saved video on Chunk End. Each clip keeps the trim already applied in the workflow.
 

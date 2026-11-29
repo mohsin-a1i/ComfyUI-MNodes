@@ -18,11 +18,20 @@ from mnodes_test.media.image import image_info, image_pixels, image_source, prep
 from mnodes_test.media.ingest import ingest_video
 from mnodes_test.media.video import inspect_source, output_frame_file, prepare_video, video_details
 from mnodes_test.video.nodes import MNodesLoadVideo
-from mnodes_test.image.nodes import MNodesLoadImage
+from mnodes_test.image.nodes import MNodesImageToTensor, MNodesLoadImage
 from mnodes_test.workflow.cache import WorkflowCache
 
 
 class LoaderTests(MediaTestCase):
+    def test_file_backed_image_converts_to_native_rgb_batch(self):
+        source = self.root / "input/source.png"
+        Image.new("RGBA", (64, 32), (255, 128, 0, 255)).save(source)
+        image, width, height = MNodesLoadImage.execute(str(source), 0, 0, .5, 1)[:3]
+        result = MNodesImageToTensor.execute(image)[0]
+        self.assertEqual(result.shape, (1, height, width, 3))
+        self.assertEqual((width, height, result.dtype), (32, 32, torch.float32))
+        torch.testing.assert_close(result[0, 0, 0], torch.tensor([1., 128 / 255, 0.]))
+
     def test_remote_preview_prefers_audible_formats(self):
         source = "https://example.com/watch"
         video = {"url": "https://cdn.example.com/video.mp4", "protocol": "https", "height": 720,

@@ -3,11 +3,10 @@ from server import PromptServer
 from .media.routes import register_routes
 from .video.nodes import MNodesLoadVideo
 from .video.reference import MNodesTrimVideoReference
-from .image.nodes import MNodesLoadImage
+from .image.nodes import MNodesImageToTensor, MNodesLoadImage
 from .workflow.cache import WorkflowCache
 from .minimax.nodes import NODES as H3_NODES
 from .minimax.chunk_nodes import NODES as CHUNK_NODES
-from .minimax.hyperflow import H3HyperFlowPatch
 from .minimax.preview import H3TinyVAEPreview, register_preview_routes
 
 WEB_DIRECTORY = "./web"
@@ -21,8 +20,8 @@ class MNodesExtension(ComfyExtension):
         await Caching().register_provider(WorkflowCache(PromptServer.instance))
 
     async def get_node_list(self):
-        return [MNodesLoadVideo, MNodesTrimVideoReference, MNodesLoadImage,
-                *H3_NODES, *CHUNK_NODES, H3HyperFlowPatch, H3TinyVAEPreview]
+        return [MNodesLoadVideo, MNodesTrimVideoReference, MNodesLoadImage, MNodesImageToTensor,
+                *H3_NODES, *CHUNK_NODES, H3TinyVAEPreview]
 
 
 async def comfy_entrypoint():

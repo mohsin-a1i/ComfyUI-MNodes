@@ -207,7 +207,7 @@ class H3ChunkLatent(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id="MNodesH3ChunkLatent", display_name="H3 Chunk Latent", category=CATEGORY,
-            description="Prepare the encoded draft and protected audio latent for IC refinement.",
+            description="Prepare the encoded draft and protected audio latent for refinement.",
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
             inputs=[io.Conditioning.Input("positive"), io.Model.Input("model")],
             outputs=[io.Latent.Output("latent"), io.Model.Output("model")])

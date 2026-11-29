@@ -15,7 +15,6 @@ MNodes provides media loaders, H3 placements, and chunked H3 generation and refi
 | `minimax/latent.py` | Build chunk-local video/audio latents, masks, guides, and outpainting regions |
 | `minimax/engine.py` | Read the current draft's reference windows |
 | `minimax/chunk_nodes.py`, `workflow/loops.py` | Reference windows, latent preparation, loop state, and assembly around the visible native graph |
-| `minimax/hyperflow.py` | IC adapter and HyperFlow model patches and schedule |
 | `minimax/preview.py`, `diagnostics.py` | Live playback/TinyVAE drafts and memory readings on normal ComfyUI errors |
 | `web/shared` | Shared crop editor, playback/trim controls, autocomplete, timing, and preview layout |
 | `web/*.js` | Per-node frontend wiring |
@@ -40,7 +39,6 @@ Native ComfyUI widgets provide inputs. Preview overlays, autocomplete, and times
 | H3 Write Chunk Video | Decoded IMAGE batch, optional chunk AUDIO or timeline MN_AUDIO | File-backed VIDEO |
 | H3 TinyVAE Preview | Positive CONDITIONING | CONDITIONING with a sampler preview hook |
 | H3 Chunk End | File-backed VIDEO and optional next-iteration references | Assembled VIDEO and progressive playback |
-| H3 HyperFlow Model Patch | MODEL and the Open-H3 IC adapter/schedule settings | MODEL, SIGMAS |
 
 `video-minimax` wires native Ref2VA into H3 Apply Placements and then the native sampler and decoders. Apply Placements intersects the placement chain with the current window and converts absolute positions to chunk-local offsets. Masked or unaligned placements can use a pixel buffer for the active chunk.
 

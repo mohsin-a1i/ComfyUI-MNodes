@@ -1,9 +1,10 @@
-"""Image loader schema and execution."""
+"""File-backed image loading and conversion to native images."""
 
 from comfy_api.latest import io
 
 from ..media.image import image_info, prepare_image
 from ..media.types import media_ref
+from ..media.windows import read_image
 from ..workflow.cache import loader_files
 from ..media.paths import source_fingerprint
 
@@ -35,3 +36,15 @@ class MNodesLoadImage(io.ComfyNode):
         info = image_info(path)
         return io.NodeOutput(media_ref("image", path), info["width"], info["height"],
                              ui={"mn_image_source": [str(original)]})
+
+
+class MNodesImageToTensor(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="MNodesImageToTensor", display_name="MNodes Image to Tensor", category="MNodes/image",
+            description="Decode a file-backed MNodes image or video frame into a native ComfyUI IMAGE.",
+            inputs=[io.Custom("MN_IMAGE").Input("image")], outputs=[io.Image.Output("image")])
+
+    @classmethod
+    def execute(cls, image):
+        return io.NodeOutput(read_image(image))
