@@ -2,7 +2,10 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import logging
 from math import prod
+from pathlib import Path
+import shutil
 from types import SimpleNamespace
 
 import comfy.memory_management
@@ -13,7 +16,6 @@ from comfy.nested_tensor import NestedTensor
 from comfy.patcher_extension import WrappersMP
 from comfy_api.latest import InputImpl, io
 from comfy_extras.nodes_minimax_h3 import AUDIO_LATENT_FPS
-from comfy_execution.graph_utils import is_link
 import folder_paths
 from safetensors import safe_open
 import torch
@@ -30,6 +32,7 @@ from .diagnostics import MemoryDiagnostics
 from .engine import reference_windows
 from .latent import apply_placements
 from .nodes import CATEGORY, backed, input_descriptors, placements_input
+from .preview import PreviewSession
 from .timeline import Chunk, FPS, Timeline, chunk_window
 
 
@@ -41,15 +44,60 @@ REFS = (
 )
 
 
+def reference_inputs():
+    return [io.Autogrow.Input(group, optional=True, template=io.Autogrow.TemplatePrefix(
+        input=io.MultiType.Input(prefix, types=list(types)), prefix=prefix + "_", min=0, max=count))
+        for group, prefix, _, types, count in REFS]
+
+
+def store_references(cls, refs, *, workspace=None, prefix=None):
+    descriptors = input_descriptors(cls) if workspace is None else {}
+    files, consumed = {}, []
+    for group, _, kind, _, _ in REFS:
+        for name, source in (refs.get(group) or {}).items():
+            field = f"{group}.{name}"
+            if workspace is None:
+                files[field] = backed(source, kind, descriptors, field)
+            else:
+                files[field] = file_backed(source, kind, workspace=workspace, name=f"{prefix}-{name}")
+            if source is not None:
+                consumed.append(field)
+    if consumed:
+        release_consumed_media(cls, consumed)
+    return files
+
+
 @dataclass
 class ChunkRun:
     timeline: Timeline
     workspace: object
+    preview: PreviewSession
     reference_files: dict = field(default_factory=dict)
+    next_references: dict = field(default_factory=dict)
     diagnostics: MemoryDiagnostics = field(default_factory=MemoryDiagnostics)
     segments: list[VideoSegment] = field(default_factory=list)
     previous: object = None
     written: int = 0
+    movie: Path | None = None
+
+    def close(self):
+        # Prompt teardown also runs after Stop. The workspace remains locked
+        # until this callback has finished publishing the partial movie.
+        stopped = self.movie is None
+        movie = self.movie
+        saved = False
+        if stopped and self.segments:
+            try:
+                temporary = assemble_movie(self.workspace, self.segments)
+                folder, name, counter, _, _ = folder_paths.get_save_image_path(
+                    "video/MNodes-partial", folder_paths.get_output_directory())
+                destination = Path(folder) / f"{name}_{counter:05}_.mp4"
+                movie = Path(shutil.move(temporary, destination))
+                saved = True
+                logging.info("[MNodes H3] Saved partial video with %s frames to %s", self.written, movie)
+            except Exception:
+                logging.exception("[MNodes H3] Could not save the partial video")
+        self.preview.close(movie, self.written, stopped=stopped, saved=saved)
 
 
 @dataclass
@@ -57,8 +105,7 @@ class ChunkIteration:
     run: ChunkRun
     opener: str
     index: int
-    chunk: Chunk | None = None
-    window_node: str | None = None
+    chunk: Chunk
 
 
 @contextmanager
@@ -77,97 +124,59 @@ class H3ChunkStart(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id=CHUNK_START, display_name="H3 Chunk Start", category=CATEGORY,
-            description="Open the loop and report the first unstitched frame and the previous finished chunk.",
+            description="Open the loop, plan the sampling window, and read references for this chunk.",
             # Expanded iterations carry the run as internal state.
-            accept_all_inputs=True, not_idempotent=True, hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+            accept_all_inputs=True, not_idempotent=True,
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.prompt, io.Hidden.execution_list],
             inputs=[io.Int.Input("frame_count", default=288, min=1),
-                    io.Int.Input("chunk_frames", default=124, min=5, step=17)],
+                    io.Int.Input("chunk_frames", default=124, min=5, step=17),
+                    io.Int.Input("window_offset", default=0, max=0, optional=True, force_input=True,
+                        tooltip="Optional offset from the first unstitched frame after chunk 1."),
+                    *reference_inputs()],
             outputs=[io.Video.Output("previous_chunk", tooltip="Previously stitched clip. Empty on the first iteration."),
-                     io.Int.Output("start_frame", tooltip="First unstitched frame, counted from 1.")])
+                     io.Int.Output("start_frame", tooltip="First sampled frame, counted from 1."),
+                     io.Int.Output("length", tooltip="Sampling length on the H3 frame grid."),
+                     *[(io.Audio if kind == "audio" else io.Image).Output(f"{prefix}_{i}")
+                       for _, prefix, kind, _, count in REFS for i in range(count)]])
 
     @classmethod
-    def execute(cls, frame_count, chunk_frames, state=None):
+    def execute(cls, frame_count, chunk_frames, window_offset=0, state=None, **refs):
         opener = str(cls.hidden.unique_id)
         resources = chunk_resources.get()
         if resources is None:
             raise RuntimeError("MNodes did not initialize the workflow's chunk resources.")
         if state is None:
             prompt = cls.hidden.dynprompt
-            ends = [chunk_starts(prompt, key) for key in prompt.all_node_ids()
+            ends = [(key, chunk_starts(prompt, key)) for key in prompt.all_node_ids()
                     if prompt.get_node(key)["class_type"] == CHUNK_END]
-            if [start for start in ends if opener in start] != [{opener}]:
+            matches = [(key, starts) for key, starts in ends if opener in starts]
+            if len(matches) != 1 or matches[0][1] != {opener}:
                 raise ValueError("Connect this H3 Chunk Start through the processing graph to exactly one H3 Chunk End.")
             timeline = Timeline(frame_count, chunk_frames)
             # Keep the workspace leased until the native graph finishes or is interrupted.
             workspace = resources.enter_context(get_cache().scratch("h3-generation"))
-            state = ChunkRun(timeline, workspace), 0
+            preview = PreviewSession(str(prompt.get_display_node_id(matches[0][0])), workspace)
+            run = ChunkRun(timeline, workspace, preview)
+            resources.callback(run.close)
+            preview.publish()
+            state = run, 0
         run, index = state
-        resources.active[opener] = ChunkIteration(run, opener, index)
-        return io.NodeOutput(run.previous, run.written + 1)
-
-
-def window_references(cls, iteration, refs):
-    prompt, node = cls.hidden.dynprompt, str(cls.hidden.unique_id)
-    inputs = prompt.get_node(node)["inputs"]
-    previous = iteration.run.reference_files
-    current = dict(previous)
-    local = set()
-    consumed = []
-    descriptors = None
-
-    for group, _, kind, _, _ in REFS:
-        for name, source in (refs.get(group) or {}).items():
-            field = f"{group}.{name}"
-            link = inputs.get(field)
-            if source is not None:
-                consumed.append(field)
-            if is_link(link) and iteration.opener in chunk_starts(prompt, link[0]):
-                local.add(name)
-                current[field] = file_backed(source, kind, workspace=iteration.run.workspace,
-                    name=f"ref-{iteration.index:04}-{name}")
-            else:
-                if descriptors is None:
-                    descriptors = input_descriptors(cls)
-                current[field] = previous[field] = backed(source, kind, descriptors, field)
-
-    release_consumed_media(cls, consumed)
-    return current, local
-
-
-class H3ChunkWindow(io.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(node_id="MNodesH3ChunkWindow", display_name="H3 Chunk Window", category=CATEGORY,
-            description="Set a 1-based generation window and split the connected timeline references into that window. "
-                        "References wired from inside the loop begin at the current window.",
-            not_idempotent=True,
-            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.prompt, io.Hidden.execution_list],
-            inputs=[io.Int.Input("start_frame", force_input=True),
-                    *[io.Autogrow.Input(group, optional=True, template=io.Autogrow.TemplatePrefix(
-                        input=io.MultiType.Input(prefix, types=list(types)), prefix=prefix+"_", min=0, max=count))
-                      for group, prefix, _, types, count in REFS]],
-            outputs=[io.Int.Output("length"),
-                     *[(io.Audio if kind == "audio" else io.Image).Output(f"{prefix}_{i}")
-                       for _, prefix, kind, _, count in REFS for i in range(count)]])
-
-    @classmethod
-    def execute(cls, start_frame, **refs):
-        iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
-        run = iteration.run
-        if iteration.chunk is not None:
-            raise ValueError("Use one H3 Chunk Window per loop.")
-        current = iteration.chunk = chunk_window(run.timeline, iteration.index, start_frame - 1, run.written)
-        iteration.window_node = str(cls.hidden.unique_id)
+        if not -run.timeline.chunk_frames < window_offset <= 0:
+            raise ValueError("The window offset must be zero or shorter than the chunk length.")
+        current = chunk_window(run.timeline, index, max(0, run.written + window_offset), run.written)
+        iteration = resources.active[opener] = ChunkIteration(run, opener, index, current)
         with stage(iteration, "read reference windows"):
-            files, local = window_references(cls, iteration, refs)
-            del refs
+            if index == 0:
+                run.reference_files = store_references(cls, refs)
+            files = run.reference_files | run.next_references
+            local = {field.split(".", 1)[1] for field in run.next_references}
             groups = {group: {} for group, *_ in REFS}
-            for field, source in sorted(files.items()):
+            for field, source in files.items():
                 group, name = field.split(".", 1)
                 if source is not None:
                     groups[group][name] = source
             windows = reference_windows(*groups.values(), chunk=current, local=local)
-        return io.NodeOutput(current.end - current.start, *[
+        return io.NodeOutput(run.previous, current.start + 1, current.end - current.start, *[
             values.get(f"{prefix}_{i}") for (_, prefix, _, _, count), values in zip(REFS, windows) for i in range(count)])
 
 
@@ -255,8 +264,6 @@ class H3WriteChunkVideo(io.ComfyNode):
     def execute(cls, images, audio=None):
         iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
         run, current = iteration.run, iteration.chunk
-        if current is None:
-            raise ValueError("Connect H3 Chunk Window to the generation path before writing the chunk.")
         count = current.emit_end - current.start
         with stage(iteration, "write chunk video"):
             if len(images) < count:
@@ -272,14 +279,14 @@ class H3WriteChunkVideo(io.ComfyNode):
 class H3ChunkEnd(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        return io.Schema(node_id="MNodesH3ChunkEnd", display_name="H3 Chunk End", category=CATEGORY,
-            description="Stitch the supplied file-backed chunk and return it as previous_chunk on the next iteration.",
+        return io.Schema(node_id=CHUNK_END, display_name="H3 Chunk End", category=CATEGORY,
+            description="Preview and stitch the supplied chunk, then hand connected references to the next H3 Chunk Start.",
             enable_expand=True, not_idempotent=True,
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.execution_list],
-            inputs=[io.Video.Input("chunk")], outputs=[io.Video.Output("video")])
+            inputs=[io.Video.Input("chunk"), *reference_inputs()], outputs=[io.Video.Output("video")])
 
     @classmethod
-    def execute(cls, chunk):
+    def execute(cls, chunk, **refs):
         end = str(cls.hidden.unique_id)
         prompt = cls.hidden.dynprompt
         iteration = active_chunk(prompt, end)
@@ -291,21 +298,25 @@ class H3ChunkEnd(io.ComfyNode):
             run.written += segment.count
             run.previous = chunk
             more = run.written < run.timeline.total_frames
+        if more:
+            with stage(iteration, "store next chunk references"):
+                run.next_references = store_references(cls, refs, workspace=run.workspace,
+                    prefix=f"ref-{iteration.index:04}")
         chunk_resources.get().active.pop(iteration.opener)
         release_loop_outputs(cls, contained - {end})
         run.diagnostics.record("chunk tensors released", current)
         if more:
+            run.preview.append(segment, iteration.index)
             if comfy.memory_management.aimdo_enabled:
                 comfy.model_prefetch.cleanup_prefetch_queues()
                 comfy.model_management.reset_cast_buffers()
                 comfy_aimdo.model_vbar.vbars_reset_watermark_limits()
-            captured = {iteration.window_node: run.reference_files}
-            graph, output = repeat_chunk(prompt, iteration.opener, end, run, iteration.index + 1, contained, captured)
+            graph, output = repeat_chunk(prompt, iteration.opener, end, run, iteration.index + 1, contained)
             return io.NodeOutput(output, expand=graph)
         with stage(iteration, "assemble movie"):
-            output = assemble_movie(run.workspace, run.segments)
-        return io.NodeOutput(InputImpl.VideoFromFile(str(output)))
+            run.movie = assemble_movie(run.workspace, run.segments)
+        return io.NodeOutput(InputImpl.VideoFromFile(str(run.movie)))
 
 
-NODES = [H3ChunkStart, H3ChunkWindow, H3ChunkLatent,
+NODES = [H3ChunkStart, H3ChunkLatent,
          H3ApplyPlacements, H3WriteChunkVideo, H3ChunkEnd]

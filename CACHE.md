@@ -10,7 +10,7 @@ Cleanup runs once, before a workflow containing MNodes starts and before ComfyUI
 2. Validate matching files and their dependencies. Keep valid matches and explicitly selected cache sources.
 3. Remove other results, inactive work, and unused locks. Active writers are protected. Windows files held open are retried on a later sweep.
 
-Success, failure, and Stop do not delete working files. Generation data is never resumed or reused between runs. User originals outside the cache, uploads in `input/image`, and saved files in `output` are unaffected.
+Success, failure, and Stop keep the working chunks. On early prompt end, the playback and assembly use the same trimmed clips to export a partial MP4 into `output/video`. Generation data is never resumed or reused between runs. User originals outside the cache, uploads in `input/image`, and saved files in `output` are unaffected by cache cleanup.
 
 ## Files
 

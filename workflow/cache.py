@@ -11,7 +11,7 @@ from ..media.cache import get_cache, reusable_files
 from ..media.downloads import AUTO_SOURCE
 from ..media.paths import resolve_media
 from .inputs import loader_inputs
-from .loops import begin_chunk_resources, end_chunk_resources
+from .loops import CHUNK_START, begin_chunk_resources, end_chunk_resources
 
 
 LOADERS = {"MNodesLoadVideo", "MNodesLoadImage"}
@@ -34,7 +34,7 @@ def media_input_kinds(node_type, inputs):
     if node_type in {"MNodesH3PlaceVideo", "MNodesH3PlaceImage", "MNodesH3PlaceAudio"}:
         kind = {"MNodesH3PlaceVideo": "video", "MNodesH3PlaceImage": "image", "MNodesH3PlaceAudio": "audio"}[node_type]
         return {name: "mask" if name == "mask" else kind for name in (kind, "mask") if name in inputs}
-    if node_type == "MNodesH3ChunkWindow":
+    if node_type == CHUNK_START:
         groups = {"ref_images": "image", "ref_videos": "video", "ref_video_audios": "audio", "ref_audios": "audio"}
         return {name: groups[name.split(".")[0]] for name in inputs if name.split(".")[0] in groups}
     return {}

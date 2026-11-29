@@ -33,15 +33,13 @@ Native ComfyUI widgets provide inputs. Preview overlays, autocomplete, and times
 | H3 Place Image | IMAGE/MN_IMAGE/VIDEO/STRING; start_frame; mode; optional prior placements and mask | H3_PLACEMENTS |
 | H3 Place Audio | AUDIO/MN_AUDIO/VIDEO/STRING; start_frame; mode; optional prior placements | H3_PLACEMENTS |
 | H3 Place Video for Outpainting | VIDEO/STRING; start_frame; left/top/right/bottom; optional prior placements | H3_PLACEMENTS, INT width/height |
-| H3 Chunk Start | Frame count and chunk length | Previous file-backed VIDEO, first unstitched frame |
+| H3 Chunk Start | Frame count, chunk length, optional window offset and initial references | Previous file-backed VIDEO, first sampled frame, sampling length, IMAGE and AUDIO reference windows |
 | MNodes Trim Video | File-backed VIDEO or filename, signed start_frame and frame_count | File-backed VIDEO clip |
-| H3 Chunk Window | 1-based source frame and optional reference media | INT length, connected IMAGE and AUDIO reference windows |
 | H3 Apply Placements | Native CONDITIONING and LATENT, H3_PLACEMENTS, relevant VAEs | CONDITIONING, LATENT |
 | H3 Chunk Latent | Refinement CONDITIONING and MODEL | LATENT, MODEL with audio protection |
 | H3 Write Chunk Video | Decoded IMAGE batch, optional chunk AUDIO or timeline MN_AUDIO | File-backed VIDEO |
 | H3 TinyVAE Preview | Positive CONDITIONING | CONDITIONING with a sampler preview hook |
-| H3 Preview Video | File-backed VIDEO for this iteration | Incoming VIDEO and progressive playback |
-| H3 Chunk End | One file-backed VIDEO | Assembled VIDEO |
+| H3 Chunk End | File-backed VIDEO and optional next-iteration references | Assembled VIDEO and progressive playback |
 | H3 HyperFlow Model Patch | MODEL and the Open-H3 IC adapter/schedule settings | MODEL, SIGMAS |
 
 `video-minimax` wires native Ref2VA into H3 Apply Placements and then the native sampler and decoders. Apply Placements intersects the placement chain with the current window and converts absolute positions to chunk-local offsets. Masked or unaligned placements can use a pixel buffer for the active chunk.
@@ -69,14 +67,14 @@ The crop editor shows original media fitted to the node width without padding, w
 
 1. Normalize inputs to file-backed media and build the timeline.
 2. Prepare model LoRAs in order through visible native loaders. ComfyUI caches that preparation independently of the run's seed, prompt, and media.
-3. Chunk Window reads the matching global video and audio spans for native Ref2VA. Loop-derived references read from their own start. External still images repeat. Short timeline references stop once they cover no new frames, and paired audio cannot outlast its video.
+3. Chunk Start reads matching timeline spans for native Ref2VA. References handed over by Chunk End override the matching initial slots and are read from their own start. Short timeline references stop once they cover no new frames, and paired audio cannot outlast its video.
 4. Build chunk-local placement plates and VAE latents. Guide adds conditioning; Regenerate and Protect initialize the latent. A connected mask overrides mode. Black protects and white regenerates. Mask reduction keeps a latent token protected only when all contributing pixels/frames are protected. Conflicting protected placements are rejected.
 5. For outpainting, center-crop the source down to multiples of 32, encode only source pixels, then insert its latent into the larger zero-filled canvas. Protect that region and leave the latent border editable. No padded-video or mask cache file is created.
 6. Select individual frames or ranges directly from the previous chunk's VIDEO. Use the image batch for Ref2VA or place the file-backed selection as a guide, initialization, or protected latent.
 7. Sample and decode the active chunk using native ComfyUI nodes. H3 Write Chunk Video saves the decoded window once. MNodes Trim Video returns a selection of that file.
-8. H3 Preview Video publishes each clip as soon as it is ready. Chunk End stitches it and repeats until the requested frame count. The draft's **Chunk overlap** group uses native bypass to pass through the original start frame, placements, and rendered clip. Enable the group to apply the previous tail and trim the new footage. Refinement uses contiguous chunks. Native Save Video publishes permanent output.
+8. Chunk End records the selected clip, publishes playback, and repeats until the requested frame count. The draft's **Chunk overlap** group uses native bypass to pass through the original start frame, placements, and rendered clip. Enable the group to apply the previous tail and trim the new footage. Refinement uses contiguous chunks. Native Save Video publishes the finished movie. On early prompt end, Chunk End uses the same assembly path for its recorded clips and saves a partial MP4 in `output/video`.
 
-H3 TinyVAE Preview attaches to the sampler's positive conditioning. H3 Preview Video combines completed-chunk playback copies with two alternating reduced-resolution CPU TinyVAE drafts. Memory diagnostics record stage boundaries, add chunk/stage context to failures, and log recent readings on OOM. They preserve ComfyUI's original exception and create no diagnostic files.
+H3 TinyVAE Preview attaches to the sampler's positive conditioning. Chunk End plays completed clips and alternating reduced-resolution CPU TinyVAE drafts during sampling. Once assembled, the preview switches to the full movie. Memory diagnostics record stage boundaries, add chunk/stage context to failures, and log recent readings on OOM. They preserve ComfyUI's original exception and create no diagnostic files.
 
 ## File lifetime
 

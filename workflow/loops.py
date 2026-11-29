@@ -17,7 +17,6 @@ class ChunkResources(ExitStack):
     def __init__(self):
         super().__init__()
         self.active = {}
-        self.previews = {}
 
 
 def begin_chunk_resources():
@@ -90,13 +89,13 @@ def loop_nodes(prompt, start, end):
     return contained
 
 
-def repeat_chunk(prompt, start, end, state, index, contained, captured_inputs):
+def repeat_chunk(prompt, start, end, state, index, contained):
     graph = GraphBuilder()
     copies = {key: graph.node(prompt.get_node(key)["class_type"], id=key) for key in contained}
     for key, copy in copies.items():
         copy.set_override_display_id(prompt.get_display_node_id(key))
         for name, value in prompt.get_node(key)["inputs"].items():
-            if name in captured_inputs.get(key, ()):
+            if key == start and name in state.reference_files:
                 continue
             if is_link(value) and value[0] in copies:
                 value = copies[value[0]].out(value[1])

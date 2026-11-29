@@ -8,7 +8,7 @@ from .workflow.cache import WorkflowCache
 from .minimax.nodes import NODES as H3_NODES
 from .minimax.chunk_nodes import NODES as CHUNK_NODES
 from .minimax.hyperflow import H3HyperFlowPatch
-from .minimax.preview import H3PreviewVideo, H3TinyVAEPreview, register_preview_routes
+from .minimax.preview import H3TinyVAEPreview, register_preview_routes
 
 WEB_DIRECTORY = "./web"
 
@@ -22,7 +22,7 @@ class MNodesExtension(ComfyExtension):
 
     async def get_node_list(self):
         return [MNodesLoadVideo, MNodesTrimVideoReference, MNodesLoadImage,
-                *H3_NODES, *CHUNK_NODES, H3HyperFlowPatch, H3PreviewVideo, H3TinyVAEPreview]
+                *H3_NODES, *CHUNK_NODES, H3HyperFlowPatch, H3TinyVAEPreview]
 
 
 async def comfy_entrypoint():

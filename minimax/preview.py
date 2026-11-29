@@ -1,5 +1,6 @@
 """Run-only playback of completed chunks and a bounded TinyVAE draft."""
 
+from pathlib import Path
 import time
 import uuid
 
@@ -15,12 +16,11 @@ import torch
 import torch.nn.functional as F
 
 from ..media.cache import get_cache
-from ..media.generation import preview_segment, video_segment, write_preview
-from ..workflow.loops import active_chunk, chunk_resources, chunk_starts
+from ..media.generation import preview_segment, write_preview
+from ..workflow.loops import active_chunk
 from .nodes import CATEGORY
 from .timeline import FPS
 
-PREVIEW_NODE = "MNodesH3Preview"
 preview_states = {}
 
 
@@ -29,22 +29,26 @@ def register_preview_routes(server):
     async def preview_state(request):
         node = request.query.get("node", "")
         state = preview_states.get(node)
-        if state and state["clips"] and not (get_cache().root / state["clips"][0]["filename"]).is_file():
-            preview_states.pop(node, None)
-            state = None
+        if state and state["clips"]:
+            clip = state["clips"][0]
+            directory = get_cache().root if clip["type"] == "input" else (
+                Path(folder_paths.get_output_directory()) / clip["subfolder"])
+            if not (directory / clip["filename"]).is_file():
+                preview_states.pop(node, None)
+                state = None
         return web.json_response(state, headers={"Cache-Control": "no-store"})
 
 
-def clip_info(path, duration, **extra):
-    return {"filename": path.name, "subfolder": "cache", "type": "input", "duration": duration, **extra}
+def clip_info(path, duration, *, saved=False, **extra):
+    subfolder = path.parent.relative_to(folder_paths.get_output_directory()).as_posix() if saved else "cache"
+    return {"filename": path.name, "subfolder": subfolder, "type": "output" if saved else "input",
+            "duration": duration, **extra}
 
 
 class PreviewSession:
-    def __init__(self, node, run):
+    def __init__(self, node, workspace):
         self.node = node
-        self.workspace = run.workspace
-        self.total_frames = run.timeline.total_frames
-        self.frames = 0
+        self.workspace = workspace
         self.run = uuid.uuid4().hex
         self.prefix = f"preview-{self.run[:8]}"
         self.clips = []
@@ -53,11 +57,11 @@ class PreviewSession:
         self.last_update = 0
         self.draft_slot = 0
 
-    def publish(self, draft=None, *, finished=False):
+    def publish(self, draft=None, *, finished=False, stopped=False):
         self.revision += 1
         state = {"node": self.node, "run": self.run, "revision": self.revision,
                  "clips": self.clips + ([draft] if draft else []), "finished": finished,
-                 "stopped": finished and self.frames < self.total_frames}
+                 "stopped": stopped}
         preview_states[self.node] = state
         PromptServer.instance.send_sync("mnodes.h3_preview", state)
 
@@ -65,13 +69,14 @@ class PreviewSession:
         target = self.workspace / f"{self.prefix}-chunk-{index}.mp4"
         preview_segment(segment.path, target, segment.first, segment.count, FPS)
         self.clips.append(clip_info(target, segment.count / FPS))
-        self.frames += segment.count
         self.publish()
 
-    def close(self):
+    def close(self, movie, frame_count, *, stopped=False, saved=False):
         self.vae = None
         if preview_states.get(self.node, {}).get("run") == self.run:
-            self.publish(finished=True)
+            if movie is not None:
+                self.clips = [clip_info(movie, frame_count / FPS, saved=saved)]
+            self.publish(finished=True, stopped=stopped)
 
     def draft(self, model, x0, shapes, chunk, step, steps):
         now = time.monotonic()
@@ -99,37 +104,17 @@ class PreviewSession:
                                step=step + 1, steps=steps, revision=self.revision + 1))
 
 
-def preview_session(prompt, node, iteration):
-    resources = chunk_resources.get()
-    display = str(prompt.get_display_node_id(node))
-    key = iteration.run.workspace, display
-    if key not in resources.previews:
-        session = PreviewSession(display, iteration.run)
-        session.publish()
-        resources.previews[key] = session
-        resources.callback(session.close)
-    return resources.previews[key]
-
-
-def sampling_previews(prompt, iteration):
+def with_sampling_preview(positive, iteration):
     if not folder_paths.get_full_path("vae_approx", "taeh3.safetensors"):
-        return []
-    return [preview_session(prompt, node, iteration) for node in prompt.all_node_ids()
-            if prompt.get_node(node)["class_type"] == PREVIEW_NODE and chunk_starts(prompt, node) == {iteration.opener}]
-
-
-def with_sampling_preview(positive, prompt, iteration):
-    previews = sampling_previews(prompt, iteration)
-    if not previews:
         return positive
+    preview = iteration.run.preview
 
     def sample(executor, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes):
         model = executor.class_obj.model_patcher
         def update(step, x0, x, steps):
             if callback is not None:
                 callback(step, x0, x, steps)
-            for preview in previews:
-                preview.draft(model, x0, latent_shapes, iteration.chunk, step, steps)
+            preview.draft(model, x0, latent_shapes, iteration.chunk, step, steps)
 
         return executor(noise, latent_image, sampler, sigmas, denoise_mask, update, disable_pbar, seed,
                         latent_shapes=latent_shapes)
@@ -146,7 +131,7 @@ class H3TinyVAEPreview(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id="MNodesH3TinyVAEPreview", display_name="H3 TinyVAE Preview", category=CATEGORY,
-            description="Connect to the sampler's positive conditioning to show CPU TinyVAE drafts on H3 Preview Video.",
+            description="Connect to the sampler's positive conditioning to show CPU TinyVAE drafts on H3 Chunk End.",
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
             inputs=[io.Conditioning.Input("positive")], outputs=[io.Conditioning.Output("positive")])
 
@@ -154,22 +139,4 @@ class H3TinyVAEPreview(io.ComfyNode):
     def execute(cls, positive):
         prompt = cls.hidden.dynprompt
         iteration = active_chunk(prompt, cls.hidden.unique_id)
-        return io.NodeOutput(with_sampling_preview(positive, prompt, iteration))
-
-
-class H3PreviewVideo(io.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(node_id=PREVIEW_NODE, display_name="H3 Preview Video", category=CATEGORY,
-            description="Play the live TinyVAE draft and finished file-backed clips. Connect the output to Chunk End.",
-            not_idempotent=True, hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
-            inputs=[io.Video.Input("video")], outputs=[io.Video.Output("video")])
-
-    @classmethod
-    def execute(cls, video):
-        prompt, node = cls.hidden.dynprompt, cls.hidden.unique_id
-        iteration = active_chunk(prompt, node)
-        run = iteration.run
-        segment = video_segment(video, run.timeline.total_frames - run.written)
-        preview_session(prompt, node, iteration).append(segment, iteration.index)
-        return io.NodeOutput(video)
+        return io.NodeOutput(with_sampling_preview(positive, iteration))

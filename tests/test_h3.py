@@ -16,16 +16,19 @@ from comfy_execution.caching import CacheKeySetInputSignature
 from comfy_execution.graph import DynamicPrompt
 from execution import IsChangedCache
 import nodes
+from server import PromptServer
 
 from mnodes_test.media.cache import get_cache
-from mnodes_test.media.generation import assemble_movie, preview_segment, video_segment, write_segment
+from mnodes_test.media.generation import VideoSegment, assemble_movie, preview_segment, video_segment, write_segment
 from mnodes_test.media.ingest import file_backed, ingest_mask, ingest_video
 from mnodes_test.minimax import engine, nodes as h3nodes
-from mnodes_test.minimax.chunk_nodes import H3ChunkStart, H3ChunkWindow
+from mnodes_test.minimax.chunk_nodes import ChunkRun, H3ChunkEnd, H3ChunkStart
+from mnodes_test.minimax.preview import PreviewSession, preview_states
 from mnodes_test.video.reference import MNodesTrimVideoReference
 from mnodes_test.media.windows import read_audio_window, read_video_window
 from mnodes_test.minimax.latent import add_guides, apply_placements, compose_latent, reduce_mask
 from mnodes_test.minimax.timeline import Timeline, Placement, chunk_window
+from mnodes_test.workflow.loops import begin_chunk_resources, chunk_resources, end_chunk_resources
 
 
 class VideoVAE:
@@ -49,15 +52,25 @@ class AudioVAE:
 
 
 class H3Tests(MediaTestCase):
+    def start_chunk_resources(self):
+        events = []
+        server = SimpleNamespace(send_sync=lambda event, state: events.append((event, state)))
+        for patcher in (patch.object(PromptServer, "instance", server, create=True), patch.dict(preview_states, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        begin_chunk_resources()
+        self.addCleanup(end_chunk_resources)
+        return events
+
     def test_new_run_invalidates_chunk_outputs_only(self):
-        classes = {node.GET_SCHEMA().node_id: node for node in (Int, H3ChunkStart, H3ChunkWindow)}
+        classes = {node.GET_SCHEMA().node_id: node for node in (Int, H3ChunkStart)}
 
         async def signatures():
             graph = {
                 "1": {"class_type": "PrimitiveInt", "inputs": {"value": 22}},
                 "2": {"class_type": "MNodesH3DraftChunkStart",
                       "inputs": {"frame_count": ["1", 0], "chunk_frames": 22}},
-                "3": {"class_type": "MNodesH3ChunkWindow", "inputs": {"start_frame": ["2", 1]}},
+                "3": {"class_type": "PrimitiveInt", "inputs": {"value": ["2", 1]}},
             }
             prompt = DynamicPrompt(graph)
             keys = CacheKeySetInputSignature(prompt, graph, IsChangedCache("test", prompt, None))
@@ -70,6 +83,74 @@ class H3Tests(MediaTestCase):
         self.assertEqual(first[0], second[0])
         self.assertNotEqual(first[1], second[1])
         self.assertNotEqual(first[2], second[2])
+
+    def test_chunk_end_hands_off_the_last_emitted_frame(self):
+        graph = {
+            "1": {"class_type": "MNodesH3DraftChunkStart", "inputs": {"frame_count": 15, "chunk_frames": 5}},
+            "2": {"class_type": "ExampleWriter", "inputs": {"length": ["1", 2]}},
+            "3": {"class_type": "MNodesTrimVideoReference",
+                  "inputs": {"video": ["2", 0], "start_frame": -1, "frame_count": 1}},
+            "4": {"class_type": "MNodesH3ChunkEnd", "inputs": {"chunk": ["2", 0], "ref_images.ref_image_0": ["3", 0]}},
+        }
+        initial = file_backed(torch.zeros(1, 32, 32, 3), "image")
+        events = self.start_chunk_resources()
+        starts, references, preview = [], [], None
+        for iteration, value in enumerate((0.25, 0.5, 0.75)):
+            opener = next(key for key, node in graph.items() if node["class_type"] == "MNodesH3DraftChunkStart")
+            closer = next(key for key, node in graph.items() if node["class_type"] == "MNodesH3ChunkEnd")
+            prompt = DynamicPrompt(graph)
+            start_hidden = SimpleNamespace(unique_id=opener, dynprompt=prompt, prompt=None, execution_list=None)
+            end_hidden = SimpleNamespace(unique_id=closer, dynprompt=prompt, execution_list=None)
+            inputs = {"ref_images": {"ref_image_0": initial}} if iteration == 0 else {}
+            with patch.object(H3ChunkStart, "hidden", start_hidden):
+                result = H3ChunkStart.execute(**graph[opener]["inputs"], **inputs)
+            starts.append(result[1])
+            references.append(result[3].mean().item())
+            self.assertIs(result[0], preview)
+
+            frames = torch.zeros(5, 32, 32, 3)
+            frames[-1] = value
+            preview = InputImpl.VideoFromFile(str(ingest_video(frames, 24)))
+            last = MNodesTrimVideoReference.execute(preview, -1, 1)[0]
+            with patch.object(H3ChunkEnd, "hidden", end_hidden), \
+                    patch("mnodes_test.minimax.chunk_nodes.release_loop_outputs"):
+                result = H3ChunkEnd.execute(preview, ref_images={"ref_image_0": last})
+            graph = result.expand
+        self.assertEqual(starts, [1, 6, 11])
+        torch.testing.assert_close(torch.tensor(references), torch.tensor([0, 0.25, 0.5]), atol=1e-4, rtol=0)
+        self.assertIsNone(graph)
+        end_chunk_resources()
+        self.assertEqual(len(events[-1][1]["clips"]), 1)
+        self.assertFalse(events[-1][1]["stopped"])
+        self.assertEqual(list((self.root / "output").rglob("*.mp4")), [])
+
+    def test_incomplete_loop_saves_only_the_selected_clip_ranges(self):
+        events = self.start_chunk_resources()
+        resources = chunk_resources.get()
+        workspace = resources.enter_context(get_cache().scratch("test-partial-movie"))
+        preview = PreviewSession("end", workspace)
+        preview.publish()
+        run = ChunkRun(Timeline(22), workspace, preview)
+        resources.callback(run.close)
+        for index, skip in enumerate((0, 2)):
+            path = workspace / f"chunk-{index:04}.mkv"
+            frames = torch.full((5, 32, 32, 3), 0.4 + index * 0.2)
+            frames[:skip] = 0
+            wave = {"waveform": torch.zeros(1, 2, 5000), "sample_rate": 24000}
+            write_segment(path, frames, wave)
+            run.segments.append(VideoSegment(path, skip, len(frames) - skip))
+            run.written += len(frames) - skip
+        end_chunk_resources()
+        movie, = (self.root / "output" / "video").glob("MNodes-partial_*.mp4")
+        with av.open(str(movie)) as container:
+            frames = [frame.to_ndarray(format="rgb24").mean() for frame in container.decode(video=0)]
+            self.assertEqual(len(frames), 8)
+            self.assertTrue(all(pixels > 75 for pixels in frames))
+            audio = container.streams.audio[0]
+            self.assertAlmostEqual(float(audio.duration * audio.time_base), 8 / 24, delta=1 / 24)
+        self.assertTrue(events[-1][1]["stopped"])
+        self.assertEqual(events[-1][1]["clips"][0]["filename"], movie.name)
+        self.assertEqual(events[-1][1]["clips"][0]["type"], "output")
 
     def test_direct_file_changes_invalidate_placements(self):
         source = self.source_video(23)
@@ -196,6 +277,27 @@ class H3Tests(MediaTestCase):
         self.assertEqual(window.call_count, 1)
         self.assertEqual(window.call_args.args[1:3], (chunk.start-34, chunk.end-chunk.start))
         self.assertEqual(guide.call_args.kwargs["frame_idx"], 0)
+
+    def test_reference_and_guide_share_the_current_window_with_overlap(self):
+        source = self.source_video(130)
+        timeline = Timeline(129, 56)
+        placements = (Placement("video", 0, source, duration=130),)
+        for index, (start, written, valid, padded) in enumerate(
+                ((0, 0, 56, 56), (34, 56, 56, 56), (68, 90, 56, 56), (102, 124, 27, 39))):
+            with self.subTest(start=start):
+                chunk = chunk_window(timeline, index, start, written)
+                latent = native._empty_av_latent(64, 32, padded)[0]
+                with patch.object(engine, "read_video_window", wraps=read_video_window) as reference_read, \
+                     patch("mnodes_test.minimax.latent.read_video_window", wraps=read_video_window) as guide_read, \
+                     patch.object(native.MiniMaxH3AddGuide, "execute", return_value=([],)) as guide:
+                    _, videos, _, _ = engine.reference_windows({}, {"ref_video_0": source}, {}, {}, chunk=chunk)
+                    add_guides(self.config(), chunk, placements, [], latent)
+                for read in (reference_read, guide_read):
+                    read.assert_called_once()
+                    self.assertEqual(read.call_args.args[1:3], (start, valid))
+                self.assertEqual(len(videos["ref_video_0"]), padded)
+                self.assertEqual(guide.call_args.kwargs["frame_idx"], 0)
+                self.assertEqual(len(guide.call_args.kwargs["image"]), padded)
 
     def test_short_references_end_without_repeating_into_later_chunks(self):
         timeline = Timeline(288)

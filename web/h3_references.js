@@ -1,45 +1,74 @@
 import { app } from "/scripts/app.js";
 
-const WINDOW = "MNodesH3ChunkWindow";
+const START = "MNodesH3DraftChunkStart";
+const END = "MNodesH3ChunkEnd";
 const REFERENCE = /^(ref_images|ref_videos|ref_video_audios|ref_audios)\.(ref_(?:image|video|video_audio|audio)_(\d+))$/;
-const INPUT = 1;
 const referenceTypes = new Map();
 const outputIndexes = new Map();
+const startUpdates = new WeakMap();
+
+function closesStart(end, start) {
+    const chunk = end.inputs.findIndex(input => input.name === "chunk");
+    const pending = [end.getInputNode(chunk)], seen = new Set();
+    while (pending.length) {
+        const node = pending.pop();
+        if (node === start) return true;
+        if (!node || seen.has(node) || node.comfyClass === START || node.comfyClass === END) continue;
+        seen.add(node);
+        node.inputs?.forEach((_input, index) => {
+            const source = node.getInputNode(index);
+            if (source) pending.push(source);
+        });
+    }
+    return false;
+}
 
 function syncReferences(node, state) {
+    if (!node.graph) return;
     const groups = new Map();
-    for (const [index, input] of node.inputs.entries()) {
-        const match = REFERENCE.exec(input.name);
-        if (!match) continue;
-        const [_, group, name, ordinal] = match;
-        if (!groups.has(group)) groups.set(group, []);
-        groups.get(group).push({ index, input, name, ordinal: Number(ordinal) });
+    const connected = new Map();
+    function readInputs(owner) {
+        for (const [index, input] of owner.inputs.entries()) {
+            const match = REFERENCE.exec(input.name);
+            if (!match) continue;
+            const [, group, name, ordinalText] = match;
+            const ordinal = Number(ordinalText);
+            if (!groups.has(group)) {
+                groups.set(group, {
+                    prefix: name.slice(0, -ordinalText.length), template: input, slots: new Map(), last: -1,
+                });
+            }
+            const entry = groups.get(group);
+            if (owner === node) entry.slots.set(ordinal, index);
+            const link = owner.getInputLink(index);
+            if (link) {
+                entry.last = Math.max(entry.last, ordinal);
+                if (!connected.has(name)) connected.set(name, link.id);
+            }
+        }
+    }
+    readInputs(node);
+    for (const end of node.graph?.findNodesByType(END) ?? []) {
+        if (closesStart(end, node)) readInputs(end);
     }
 
-    const connected = new Map();
     const unused = [];
-    for (const [group, slots] of groups) {
-        slots.sort((a, b) => a.ordinal - b.ordinal);
-        const last = slots.findLast(slot => slot.input.link != null)?.ordinal ?? -1;
-        const gap = slots.find(slot => slot.ordinal < last && slot.input.link == null);
-        if (gap && node.comfyDynamic?.autogrow?.[group]) {
-            // Older saves can have an empty slot before a linked one. Ask native
-            // autogrow to compact it using its normal disconnect behavior.
-            const links = slots.map(slot => slot.input.link ?? "").join(",");
-            if (state.gaps.get(group) !== links) {
-                state.gaps.set(group, links);
-                node.onConnectionsChange(INPUT, gap.index, false, null, gap.input);
-                return;
-            }
-        } else {
-            state.gaps.delete(group);
+    let changed = false;
+    for (const [group, {prefix, template, slots, last}] of groups) {
+        for (let ordinal = 0; ordinal <= last + 1; ordinal++) {
+            const name = prefix + ordinal;
+            if (!referenceTypes.has(name) || slots.has(ordinal)) continue;
+            // Native autogrow handles local links. A link on Chunk End can advance
+            // this group even when the matching input on Chunk Start is empty.
+            node.addInput(`${group}.${name}`, template.type, {localized_name: name, shape: template.shape});
+            changed = true;
         }
-        for (const { index, input, name, ordinal } of slots) {
-            if (input.link != null) connected.set(name, input.link);
-            else if (ordinal > last + 1) unused.push(index);
+        for (const [ordinal, index] of slots) {
+            if (ordinal > last + 1) unused.push(index);
         }
     }
     for (const index of unused.sort((a, b) => b - a)) node.removeInput(index);
+    changed ||= unused.length > 0;
 
     // Native autogrow can move an input link to a lower ordinal on disconnect.
     // Move its output name with it so downstream edges still read the same source.
@@ -59,7 +88,6 @@ function syncReferences(node, state) {
         assigned.add(output.name);
     }
 
-    let changed = unused.length > 0;
     for (let index = node.outputs.length - 1; index >= 0; index--) {
         const output = node.outputs[index];
         if (!outputIndexes.has(output.name)) {
@@ -103,7 +131,7 @@ function outputIndexFor(workflow, id, slot) {
 app.registerExtension({
     name: "MNodes.H3References",
     beforeRegisterNodeDef(type, data) {
-        if (data.name !== WINDOW) return;
+        if (data.name !== START) return;
         data.output_name.forEach((name, index) => {
             outputIndexes.set(name, index);
             if (name.startsWith("ref_")) referenceTypes.set(name, data.output[index]);
@@ -120,8 +148,21 @@ app.registerExtension({
         };
     },
     nodeCreated(node) {
-        if (node.comfyClass !== WINDOW) return;
-        const state = { connected: new Map(), gaps: new Map(), pending: false };
+        if (node.comfyClass === END) {
+            function updateStarts() {
+                for (const start of node.graph?.findNodesByType(START) ?? []) startUpdates.get(start)?.();
+            }
+            for (const key of ["onConfigure", "onConnectionsChange", "onRemoved"]) {
+                const previous = node[key];
+                node[key] = function () {
+                    updateStarts();
+                    return previous?.apply(this, arguments);
+                };
+            }
+            return;
+        }
+        if (node.comfyClass !== START) return;
+        const state = { connected: new Map(), pending: false };
         function schedule() {
             if (state.pending) return;
             state.pending = true;
@@ -135,7 +176,6 @@ app.registerExtension({
         node.onConfigure = function () {
             const result = configured?.apply(this, arguments);
             state.connected.clear();
-            state.gaps.clear();
             schedule();
             return result;
         };
@@ -145,6 +185,7 @@ app.registerExtension({
             schedule();
             return result;
         };
+        startUpdates.set(node, schedule);
         schedule();
     },
     setup() {
@@ -154,7 +195,7 @@ app.registerExtension({
             // Workflow files use the visible slots. API prompts keep the Python schema's fixed indexes.
             for (const { inputs } of Object.values(prompt.output)) {
                 for (const value of Object.values(inputs)) {
-                    if (!Array.isArray(value) || value.length !== 2 || prompt.output[value[0]]?.class_type !== WINDOW) continue;
+                    if (!Array.isArray(value) || value.length !== 2 || prompt.output[value[0]]?.class_type !== START) continue;
                     const index = outputIndexFor(prompt.workflow, String(value[0]), value[1]);
                     if (index !== undefined) value[1] = index;
                 }

@@ -20,15 +20,13 @@ Requires a current ComfyUI with the V3 node API and native MiniMax H3 nodes. The
 | H3 Place Image | Place an image or the first frame of a file-backed video selection | H3_PLACEMENTS |
 | H3 Place Audio | Put audio on the timeline | H3_PLACEMENTS |
 | H3 Place Video for Outpainting | Encode the source separately and add editable latent borders | H3_PLACEMENTS, width, height |
-| H3 Chunk Start | Open the draft or refinement loop | `previous_chunk`, `start_frame` |
+| H3 Chunk Start | Open the loop and read the current reference windows | Previous clip, first sampled frame, sampling length, IMAGE/AUDIO references |
 | MNodes Trim Video | Select a range from a local file-backed video | File-backed VIDEO clip |
-| H3 Chunk Window | Set the source range and split connected references | Length and connected IMAGE/AUDIO references |
 | H3 Apply Placements | Apply a placement chain to the current chunk | CONDITIONING and LATENT |
 | H3 Chunk Latent | Prepare the IC upscale input and protect audio during sampling | LATENT, MODEL |
 | H3 Write Chunk Video | Save one decoded chunk for trimming and reuse in the loop | File-backed VIDEO |
 | H3 TinyVAE Preview | Enable CPU TinyVAE playback during sampling | CONDITIONING |
-| H3 Preview Video | Play TinyVAE drafts and completed clips as they arrive | Incoming VIDEO |
-| H3 Chunk End | Stitch one clip per iteration and make it available as `previous_chunk` | Assembled VIDEO |
+| H3 Chunk End | Preview and stitch each clip, then hand references to the next chunk | Assembled VIDEO |
 | H3 HyperFlow Model Patch | Apply the Open-H3 IC adapters and schedule | MODEL, SIGMAS |
 
 Use `input/...` or `output/...` filenames in source fields. Image uploads go to `input/image`. Source and cookie fields offer autocomplete. Load Video also accepts HTTP(S) URLs and an optional Netscape cookie file.
@@ -60,19 +58,21 @@ Placements center-crop source dimensions down to multiples of 32. Outpainting pa
 
 **Trim a video reference.** Frame 1 is the first frame and -1 is the last, using the source's frame rate. The `clip` output carries a window into the original file. The window includes audio when present.
 
-**Split references.** Connect loader outputs to H3 Chunk Window. It splits external video and audio at the current timeline positions and repeats still images. Its connected reference outputs feed native Ref2VA. To reference interim footage, select a range of `previous_chunk` with MNodes Trim Video and connect it to Chunk Window. References wired from inside the loop use the selected clip from its first frame. Image slots use the first selected frame.
+**Split and carry references.** Connect loader outputs to H3 Chunk Start. It splits video and audio sources at their positions on the full timeline. Its reference outputs feed native Ref2VA. A reference connected to H3 Chunk End replaces the matching Start reference for the next iteration. End references read from the beginning of the supplied clip. The draft connects the loaded image to Start's `ref_image_0` and a one-frame selection from the emitted clip to End's `ref_image_0`.
 
 **Apply timeline placements.** Chain the Place nodes into **H3 Apply Placements** after native Ref2VA. Their inputs can come from loaders or an interim video selection. Placement starts are 1-based on the entire movie. Each iteration reads the portion that intersects its window.
 
 **Refinement workflow** (`video-minimax-refinement`). Select the saved draft in **MNodes Load Video**. Its frame count drives H3 Chunk Start and its audio feeds H3 Write Chunk Video. Set the target dimensions on native **MiniMax H3 Latent Upscale With Model**.
 
-**Live preview.** Both workflows route the sampler's positive conditioning through **H3 TinyVAE Preview**. It sends in-progress video to **H3 Preview Video** using `models/vae_approx/taeh3.safetensors`. Bypass the TinyVAE node to show completed clips only.
+**Live preview.** Both workflows show playback on **H3 Chunk End**. **H3 TinyVAE Preview** adds in-progress drafts using `models/vae_approx/taeh3.safetensors`. Bypass the TinyVAE node to show completed clips only.
 
-**Video outpainting.** The saved draft uses Load Video's MiniMax format to match H3's 24 FPS timeline. The loader sets the total frame count, H3 Place Video for Outpainting supplies the padded dimensions, and H3 Chunk Window sets each sampling length. The saved outpainting setup uses contiguous chunks.
+**Partial export.** If the prompt ends early after Chunk End has accepted at least one clip, it stitches those clips into `output/video/MNodes-partial_*.mp4` and shows the saved video on Chunk End. Each clip keeps the trim already applied in the workflow.
+
+**Video outpainting.** Use Load Video's MiniMax format to match H3's 24 FPS timeline. The loader sets the total frame count, H3 Place Video for Outpainting supplies the padded dimensions, and H3 Chunk Start sets each sampling length.
 
 For a prompt-based draft, bypass H3 Place Video for Outpainting and disconnect its width and height links and Load Video's frame count link. Set those values on MiniMax H3 Reference to Video and H3 Chunk Start. Image conditioning, image placement, and the LoRA loaders can be enabled individually.
 
-**Optional overlap.** Right-click the **Chunk overlap** group and choose **Set Group Nodes to Always** to use the previous chunk's last 22 frames as both a **Guide** and a **Protect** placement. Choose **Bypass Group Nodes** to render contiguous chunks. **Overlap start frame (from end)** controls the tail selection and the repeated prefix trimmed before stitching. With a 22-frame overlap, use a chunk size of at least 56.
+**Optional overlap.** Enable the **Chunk overlap** group to use the previous chunk's last 22 frames as both a **Guide** and a **Protect** placement. **Overlap start frame (from end)** also supplies the sampling window offset. The trim node removes the repeated prefix before stitching. Bypass the group to render contiguous chunks, as in the saved draft. With a 22-frame overlap, use a chunk size of at least 56.
 
 H3 uses 24 FPS and generation lengths of `5 + 17k` frames. For a 12-second timeline, use 288 frames. Short video reference windows repeat their last frame when the model grid requires padding. Later chunks omit references whose media has ended.
 

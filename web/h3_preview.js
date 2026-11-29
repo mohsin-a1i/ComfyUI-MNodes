@@ -9,7 +9,7 @@ const clock = value => `${Math.floor(value / 60)}:${String(Math.floor(value % 60
 app.registerExtension({
     name: "MNodes.H3Preview",
     beforeRegisterNodeDef(type, data) {
-        if (data.name !== "MNodesH3Preview") return;
+        if (data.name !== "MNodesH3ChunkEnd") return;
         const created = type.prototype.onNodeCreated;
         type.prototype.onNodeCreated = function () {
             created?.apply(this, arguments);
@@ -41,7 +41,8 @@ app.registerExtension({
                 setMediaIcon(play, playing ? "pause" : "play", playing ? "Pause" : "Play");
                 setMediaIcon(sound, player.muted ? "muted" : "volume", player.muted ? "Unmute" : "Mute");
                 const clip = clips[index];
-                const status = waiting ? "Waiting for the next chunk" : stopped ? "Generation stopped"
+                const status = waiting ? "Waiting for the next chunk"
+                    : stopped ? (clip?.type === "output" ? "Partial video saved" : "Generation stopped")
                     : clip?.rough ? `TinyVAE draft · step ${clip.step}/${clip.steps}` : "Completed footage";
                 label.textContent = clip ? `${clock(position())} / ${clock(total())} · ${status}`
                     : stopped ? status : "";
