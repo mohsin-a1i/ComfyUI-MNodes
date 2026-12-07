@@ -23,7 +23,7 @@ def reduce_mask(mask, height, width):
     return torch.stack(result)[None, None]
 
 
-def apply_placements(config, chunk, placements, positive, latent):
+def apply_placements(config, chunk, placements, positive, latent, *, protected_audio=None):
     active = tuple(p for p in placements if p.start < chunk.emit_end and p.start + p.duration > chunk.start)
     if any(p.kind == "audio" for p in active) and config.audio_vae is None:
         raise ValueError("Connect the audio VAE to apply audio placements.")
@@ -31,8 +31,35 @@ def apply_placements(config, chunk, placements, positive, latent):
         raise ValueError("Connect the video VAE to apply image or video placements.")
     encoded = {}
     if any(not p.is_guide for p in active):
-        latent = compose_latent(config, chunk, active, latent, encoded)
+        latent = compose_latent(config, chunk, active, latent, encoded, protected_audio=protected_audio)
     return add_guides(config, chunk, active, positive, latent, encoded), latent
+
+
+def restore_protected_latent(original, sampled):
+    mask = original.get("noise_mask")
+    if mask is None:
+        return sampled
+
+    source, current = original["samples"], sampled["samples"]
+    if not source.is_nested or not current.is_nested:
+        raise ValueError("Connect the original and sampled H3 audio/video latents.")
+
+    masks = mask.unbind() if mask.is_nested else (mask, None)
+    restored = []
+    for clean, partial, region in zip(source.unbind(), current.unbind(), masks, strict=True):
+        if clean.shape != partial.shape:
+            raise ValueError("The original and sampled H3 latents must have the same shape.")
+        if region is None:
+            restored.append(partial)
+            continue
+        if (region.ndim != partial.ndim or region.shape[2:] != partial.shape[2:]
+                or region.shape[0] not in (1, partial.shape[0])
+                or region.shape[1] not in (1, partial.shape[1])):
+            region = reshape_mask(region.float(), partial.shape)
+        # Only zero-mask regions are fixed. Keep the solver state everywhere else.
+        fixed = region.to(device=partial.device) == 0
+        restored.append(torch.where(fixed, clean.to(partial), partial))
+    return {**sampled, "samples": NestedTensor(tuple(restored)), "noise_mask": mask}
 
 
 def placement_frames(config, placement, start, length):
@@ -66,7 +93,7 @@ def encode_aligned(config, chunk, sources, video, video_mask, encoded):
     return video
 
 
-def compose_latent(config, chunk, placements, latent, shared=None):
+def compose_latent(config, chunk, placements, latent, shared=None, *, protected_audio=None):
     video, audio = latent["samples"].unbind()
     existing = latent.get("noise_mask")
     video_mask, audio_mask = existing.unbind() if existing is not None and existing.is_nested else (existing, None)
@@ -126,7 +153,7 @@ def compose_latent(config, chunk, placements, latent, shared=None):
         video = video.clone()
     for placement, (first, last) in outpaint_sources:
         video, video_mask = place_outpaint(config, chunk, placement, first, last, video, video_mask)
-    audio, audio_mask = compose_audio(config, chunk, placements, audio, audio_mask)
+    audio, audio_mask = compose_audio(config, chunk, placements, audio, audio_mask, protected_audio=protected_audio)
     return {**latent, "samples": NestedTensor((video, audio)), "noise_mask": NestedTensor((video_mask, audio_mask))}
 
 
@@ -161,7 +188,7 @@ def place_outpaint(config, chunk, placement, first, last, video, video_mask):
     return video, video_mask
 
 
-def compose_audio(config, chunk, placements, audio, audio_mask=None):
+def compose_audio(config, chunk, placements, audio, audio_mask=None, *, protected_audio=None):
     sources = [p for p in placements if p.kind == "audio" and not p.is_guide
                and intersection(p, p.duration, chunk)]
     if not sources:
@@ -179,6 +206,10 @@ def compose_audio(config, chunk, placements, audio, audio_mask=None):
             continue
         wave = fit_audio(read_audio_window(placement.media, first-placement.start, last-first), rate)
         start = round(first*rate/FPS) - round(chunk.start*rate/FPS)
+        if placement.mode == "protect" and protected_audio is not None:
+            # Preserve the video interval even when the audio latent grid ends a little early.
+            span = round(last*rate/FPS) - round(first*rate/FPS)
+            protected_audio.append((start, rate, wave[..., :span]))
         length = min(wave.shape[-1], samples-start)
         if length <= 0:
             continue

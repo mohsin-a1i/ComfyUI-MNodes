@@ -3,21 +3,17 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
-import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import threading
 import time
 import uuid
+from weakref import WeakValueDictionary
 
 import folder_paths
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 
 def file_digest(path):
@@ -56,7 +52,24 @@ def _dependencies(entries, roots):
 
 
 _thread_lock = threading.RLock()
+_writer_locks = WeakValueDictionary()
+_active_previews = {}
 _reusable_files = ContextVar("mnodes_reusable_files", default=None)
+_preview_write = ContextVar("mnodes_preview_write", default=False)
+
+_RESULT_NAMES = {
+    "download-video": "source-video",
+    "video-trim-crop": "edited-source-video",
+    "image-crop": "edited-source-image",
+    "image-preview": "source-image-preview",
+    "ingest-image": "source-image",
+    "ingest-mask": "source-mask",
+    "ingest-audio": "source-audio",
+    "audio-trim": "edited-source-audio",
+    "ingest-video-rgb16": "source-video",
+    "ingest-encoded-video": "source-video",
+    "ingest-native-video": "source-video",
+}
 
 
 @contextmanager
@@ -69,80 +82,78 @@ def reusable_files(requests):
 
 
 @contextmanager
-def _lock(path, blocking=True):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+b") as handle:
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        while True:
-            try:
-                handle.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    raise
-                if not blocking:
-                    yield False
-                    return
-                time.sleep(0.05)
-        try:
-            yield True
-        finally:
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+def preview_writes():
+    token = _preview_write.set(True)
+    try:
+        yield
+    finally:
+        _preview_write.reset(token)
 
 
-class Workspace:
-    """A group of prefixed files in the flat cache, rather than a directory."""
-    def __init__(self, root, key):
-        if not key.isalnum():
-            raise ValueError("Invalid temporary workspace identifier.")
-        self.root = root
-        self.prefix = f"work-{key}-"
+class FileKey(os.PathLike):
+    """An index key. Resolve its path only when passing it to file or native APIs."""
 
-    def __truediv__(self, name):
-        if Path(name).name != name:
-            raise ValueError("Temporary filenames cannot contain directories.")
-        return self.root / (self.prefix + name)
+    def __init__(self, store, key):
+        self.store = store
+        self.key = key
 
-    def glob(self, pattern):
-        return self.root.glob(self.prefix + pattern)
+    @property
+    def path(self):
+        return self.store.retrieve(self.key)
+
+    def __fspath__(self):
+        return str(self.path)
+
+    __str__ = __fspath__
+
+    def __eq__(self, other):
+        if isinstance(other, FileKey):
+            return (self.store.root, self.key) == (other.store.root, other.key)
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((self.store.root, self.key))
 
 
 class MediaCache:
+    """Allocate, publish, and resolve files through the cache index."""
+
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.index_path = self.root / "index.json"
 
     def _path(self, relative):
-        path = (self.root / relative).resolve()
-        if path.parent != self.root or path.name == "index.json" or path.name.startswith("."):
+        path = self.root / relative
+        if (path.parent != self.root or path.is_symlink() or path.resolve().parent != self.root
+                or path.name == "index.json" or path.name.startswith(".")):
             raise ValueError("Cache path is outside the MNodes cache.")
         return path
 
     @contextmanager
     def _index(self):
-        with _thread_lock, _lock(self.root / "lock-index.lock"):
+        with _thread_lock:
             if self.index_path.exists():
                 index = json.loads(self.index_path.read_text(encoding="utf-8"))
                 if index.get("owner") != "ComfyUI-MNodes":
                     raise ValueError("Unsupported cache/index.json; expected the MNodes cache index.")
             else:
-                index = {"owner": "ComfyUI-MNodes", "revision": 0, "entries": {}, "temporary": {}}
+                index = {"owner": "ComfyUI-MNodes", "revision": 0, "entries": {}}
             before = json.dumps(index, sort_keys=True)
+            index.pop("infrastructure", None)
+            index.pop("temporary", None)
+            index.pop("workspace_counter", None)
+            index.pop("file_counters", None)
+            index["locks"] = {key: state for (root, key), state in _active_previews.items() if root == self.root}
+            files = index.setdefault("files", {})
+            legacy = index.pop("delete_next", ())
+            if legacy:
+                tracked = {record["file"] for table in ("entries", "files") for record in index[table].values()}
+                for name in set(legacy) - tracked:
+                    files[uuid.uuid4().hex] = {"file": name}
             yield index
-            index["infrastructure"] = sorted(path.name for path in self.root.glob("lock-*.lock"))
             if not self.index_path.exists() or json.dumps(index, sort_keys=True) != before:
-                pending = self.root / "mnodes-index.pending"
+                pending = self.root / "index.pending"
                 with pending.open("w", encoding="utf-8") as output:
                     json.dump(index, output, indent=2, sort_keys=True)
                     output.flush()
@@ -164,58 +175,151 @@ class MediaCache:
             return False
         return True
 
+    def _reuse(self, key, request):
+        with self._index() as index:
+            entry = index["entries"].get(key)
+            if entry and self._valid(entry):
+                if request:
+                    entry["requests"] = sorted(set(entry.get("requests", [])) | {request})
+                return FileKey(self, key)
+
+    def find_requested(self, operation, **settings):
+        requests = _reusable_files.get() or {}
+        request = requests.get(f"{operation}-lookup", requests.get(operation))
+        if request is None:
+            return None
+        with self._index() as index:
+            for key, entry in index["entries"].items():
+                if (entry["operation"] == operation and request in entry["requests"]
+                        and all(entry["settings"].get(name) == value for name, value in settings.items())
+                        and self._valid(entry)):
+                    return FileKey(self, key)
+        return None
+
+    def retrieve(self, key):
+        with self._index() as index:
+            record = index["entries"].get(key) or index["files"].get(key)
+            if record is None:
+                raise FileNotFoundError("Media file key is no longer in the cache.")
+            return self._path(record["file"])
+
+    def identify(self, path):
+        if path.parent == self.root:
+            with self._index() as index:
+                for table in ("entries", "files"):
+                    for key, record in index[table].items():
+                        if record["file"] == path.name:
+                            return FileKey(self, key)
+        return path
+
+    def _filename(self, index, name, suffix):
+        filename = name + suffix
+        if Path(filename).name != filename or filename.startswith(".") or filename in {"index.json", "index.pending"}:
+            raise ValueError("Invalid cache filename.")
+        occupied = {record["file"] for table in ("entries", "files") for record in index[table].values()}
+        path = self.root / filename
+        number = 1
+        while path.name in occupied or path.exists() or path.is_symlink():
+            number += 1
+            path = self.root / f"{name}-{number}{suffix}"
+        return path
+
+    def allocate(self, name, suffix, *, directory=False):
+        key = uuid.uuid4().hex
+        with self._index() as index:
+            path = self._filename(index, name, suffix)
+            index["files"][key] = {"file": path.name}
+            if directory:
+                index["files"][key]["directory"] = True
+        if directory:
+            path.mkdir()
+        return FileKey(self, key)
+
+    def _discard(self, record):
+        path = self._path(record["file"])
+        if record.get("directory") and path.is_dir():
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                return False
+            return True
+        return _remove_file(path)
+
+    def discard(self, ref):
+        with self._index() as index:
+            record = index["files"].get(ref.key)
+            if record and self._discard(record):
+                del index["files"][ref.key]
+                return True
+        return False
+
     def build(self, operation, suffix, producer, *, sources=(), settings=None, content=None):
         """Reuse matching files; only loader-scoped results survive the next sweep."""
-        records = [source_record(path) for path in sources]
-        identity = {"operation": operation, "format": suffix, "sources": records, "settings": settings, "content": content}
+        media_records = [source_record(path) for path in sources]
+        identity = {"operation": operation, "format": suffix, "sources": media_records, "settings": settings, "content": content}
         key = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        writer_key = self.root, key
+        name = _RESULT_NAMES.get(operation, operation)
+        boundary = settings["boundary"] if operation == "video-frame" else None
+        if boundary:
+            name = "source-video"
+        pending_name = f"{name}-{boundary}-frame" if boundary else name
         request = (_reusable_files.get() or {}).get(operation)
-        with _lock(self.root / ("lock-" + key + ".lock")):
-            with self._index() as index:
-                entry = index["entries"].get(key)
-                if entry and self._valid(entry):
-                    if request:
-                        entry["requests"] = sorted(set(entry.get("requests", [])) | {request})
-                    return self._path(entry["file"])
-            with self.scratch(operation) as workspace:
-                pending = workspace / ("result" + suffix)
-                producer(pending, workspace)
-                if not pending.is_file() or not pending.stat().st_size:
+        with _thread_lock:
+            writer = _writer_locks.setdefault(writer_key, threading.Lock())
+        with writer:
+            if cached := self._reuse(key, request):
+                return cached
+            with self._pending(operation, key, pending_name, suffix, media_records) as pending:
+                target = pending.path
+                producer(target)
+                if not target.is_file() or not target.stat().st_size:
                     raise ValueError(f"{operation} did not produce a complete media file.")
                 # Do not publish output made from a source that changed during processing.
-                if records != [source_record(path) for path in sources]:
+                if media_records != [source_record(path) for path in sources]:
                     raise ValueError("The media source changed during processing; retry the workflow.")
-                digest = file_digest(pending)
-                target = self.root / (key + suffix)
+                digest = file_digest(target)
                 with self._index() as index:
-                    os.replace(pending, target)
+                    del index["files"][pending.key]
                     stat = target.stat()
+                    previous = index["entries"].get(key)
+                    if previous:
+                        index["files"][uuid.uuid4().hex] = {"file": previous["file"]}
                     dependencies = [item for item, value in index["entries"].items()
-                                    if any(source["path"] == str(self._path(value["file"])) for source in records)]
+                                    if any(source["path"] == str(self._path(value["file"])) for source in media_records)]
                     index["entries"][key] = {"file": target.relative_to(self.root).as_posix(),
                         "requests": [request] if request else [],
-                        "operation": operation, "settings": settings, "content": content, "sources": records, "dependencies": dependencies,
+                        "operation": operation, "settings": settings, "content": content, "sources": media_records, "dependencies": dependencies,
                         "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest,
                         "created": time.time()}
-                return target
+                return FileKey(self, key)
 
     @contextmanager
-    def scratch(self, purpose):
-        key = uuid.uuid4().hex
-        with _lock(self.root / ("lock-" + key + ".lock")):
-            workspace = Workspace(self.root, key)
-            with self._index() as index:
-                index["temporary"][key] = {"prefix": workspace.prefix,
-                    "purpose": purpose, "created": time.time()}
-            # The next workflow sweep removes inactive work, regardless of how this operation exits.
-            yield workspace
+    def _pending(self, operation, key, name, suffix, sources):
+        with _thread_lock:
+            pending = self.allocate(name, suffix)
+            if _preview_write.get():
+                with self._index() as index:
+                    files = [record["path"] for record in sources if Path(record["path"]).parent == self.root]
+                    path = self._path(index["files"][pending.key]["file"])
+                    _active_previews[self.root, key] = index["locks"][key] = {
+                        "purpose": operation, "files": [*files, str(path)]}
+        try:
+            yield pending
+        finally:
+            if _preview_write.get():
+                with self._index() as index:
+                    del _active_previews[self.root, key]
+                    del index["locks"][key]
 
     def cleanup(self, requests, sources=()):
-        """Retain files needed by the incoming workflow, then discard the rest."""
+        """Delete obsolete files recorded in the index."""
         removed = []
         invalidate_outputs = False
         with self._index() as index:
             sources = {str(Path(path).resolve()) for path in sources}
+            protected = {path for preview in index["locks"].values() for path in preview["files"]}
+            sources.update(protected)
             roots = {key for key, entry in index["entries"].items()
                     if requests.intersection(entry.get("requests", []))
                     or str(self._path(entry["file"])) in sources}
@@ -231,35 +335,19 @@ class MediaCache:
             keep = _dependencies(index["entries"], roots - invalid)
             invalid = index["entries"].keys() - keep
             for key in invalid:
-                with _lock(self.root / ("lock-" + key + ".lock"), blocking=False) as acquired:
-                    if acquired:
-                        path = self._path(index["entries"][key]["file"])
-                        if not _remove_file(path):
-                            continue
-                        invalidate_outputs |= bool(index["entries"][key].get("requests")) or str(path) in sources
-                        del index["entries"][key]
-                        removed.append(str(path))
-            for key in list(index["temporary"]):
-                with _lock(self.root / ("lock-" + key + ".lock"), blocking=False) as acquired:
-                    if acquired:
-                        del index["temporary"][key]
-            tracked = {self._path(entry["file"]) for entry in index["entries"].values()}
-            active = {work["prefix"] for work in index["temporary"].values()}
-            for path in self.root.iterdir():
-                if (path.is_file() and path != self.index_path and path not in tracked
-                    and str(path.resolve()) not in sources
-                    and not path.name.startswith("lock-")
-                    and not any(path.name.startswith(prefix) for prefix in active)):
-                    if _remove_file(path):
-                        removed.append(str(path))
-            for path in self.root.glob("lock-*.lock"):
-                key = path.name[len("lock-"):-len(".lock")]
-                if len(key) not in (32, 64) or any(char not in "0123456789abcdef" for char in key) or key in index["temporary"] or key in index["entries"]:
+                path = self._path(index["entries"][key]["file"])
+                if str(path) in protected:
                     continue
-                with _lock(path, blocking=False) as acquired:
-                    pass
-                if acquired and _remove_file(path):
-                    removed.append(str(path))
+                if not _remove_file(path):
+                    continue
+                invalidate_outputs |= bool(index["entries"][key].get("requests")) or str(path) in sources
+                del index["entries"][key]
+                removed.append(str(path))
+            for key, record in list(index["files"].items()):
+                path = str(self._path(record["file"]))
+                if path not in sources and self._discard(record):
+                    del index["files"][key]
+                    removed.append(path)
             if invalidate_outputs:
                 index["revision"] += 1
             return index["revision"], removed

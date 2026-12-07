@@ -58,9 +58,7 @@ class PlacementNode(io.ComfyNode):
             node = str(cls.hidden.unique_id)
             iteration = input_iteration(cls.hidden.execution_list.dynprompt, node, field)
             if iteration is not None:
-                file_id = node.replace(".", "-").replace(":", "-")
-                return file_backed(source, kind, workspace=iteration.run.workspace,
-                                   name=f"place-{iteration.index:04}-{file_id}-{field}")
+                return file_backed(source, kind, temporary=True)
         return backed(source, kind, input_descriptors(cls), field)
 
     @classmethod
@@ -168,7 +166,8 @@ class H3PlaceAudio(PlacementNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id="MNodesH3PlaceAudio", display_name="H3 Place Audio", category=CATEGORY,
-            description="Place audio at start_frame. " + PLACEMENT_MODES,
+            description="Place audio at start_frame. " + PLACEMENT_MODES
+                        + " H3 Write Chunk Video preserves source samples in protected regions.",
             hidden=[io.Hidden.prompt, io.Hidden.unique_id, io.Hidden.execution_list],
             inputs=[io.MultiType.Input("audio", types=[io.Audio, io.Custom("MN_AUDIO"), io.Video, io.String]),
                     io.Int.Input("start_frame", default=1, min=1, tooltip="Frame 1 is the first frame of the full timeline."),

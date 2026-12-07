@@ -14,6 +14,7 @@ class Element {
     getBoundingClientRect() { return {left: 0, width: 100}; }
     get isConnected() { return Boolean(this.parent); }
     get childElementCount() { return this.children.length; }
+    get parentElement() { return this.parent; }
     remove() {
         if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
         this.parent = undefined;
@@ -45,16 +46,15 @@ assert.deepEqual(changes.at(-1), ["end_time", 7.999, true]);
 seek.onpointerdown(pointer(50));
 assert.equal(seeks.at(-1), 5);
 
-let panel;
-const node = {size: [420, 500], addDOMWidget: (_, __, element) => { panel = element; },
-    computeSize: () => [420, 500], setSize() {}};
+const panel = new Element();
 const created = [];
 document.createElement = () => { const item = new Element(); created.push(item); return item; };
-const partialUpdate = addFramePreviews(node);
-const [, firstImage, lastImage] = created;
+const partialUpdate = addFramePreviews(panel);
+const [frames, firstImage, lastImage] = created;
 partialUpdate(["first-a", "last-a"]);
 assert.equal(panel.children.length, 0, "Images have no placeholder while loading");
 firstImage.onload(); lastImage.onload();
+assert.deepEqual(panel.children, [frames]);
 const pendingLastLoad = lastImage.onload;
 partialUpdate(["first-b"]);
 assert.equal(lastImage.requests, 1);
@@ -65,7 +65,7 @@ partialUpdate([undefined, "last-b"]);
 assert.equal(firstImage.requests, 2);
 assert.equal(firstImage.isConnected, true);
 lastImage.onload();
-assert.deepEqual(panel.children, [firstImage, lastImage]);
+assert.deepEqual(frames.children, [firstImage, lastImage]);
 partialUpdate([]);
 assert.equal(panel.children.length, 0);
 assert.equal(firstImage.getAttribute("src"), undefined);

@@ -20,19 +20,21 @@ import folder_paths
 from safetensors import safe_open
 import torch
 
-from ..media.cache import get_cache
-from ..media.generation import VideoSegment, assemble_movie, video_segment, write_segment
+from ..media.cache import FileKey, get_cache
+from ..media.generation import MovieWriter, restore_protected_audio, video_segment, write_segment
 from ..media.ingest import file_backed
-from ..media.windows import read_audio_window
+from ..media.types import FrameRef
+from ..media.windows import read_audio_window, source_file
 from ..workflow.inputs import release_consumed_media
 from ..workflow.loops import (
-    CHUNK_END, CHUNK_START, active_chunk, chunk_resources, chunk_starts, loop_nodes, release_loop_outputs, repeat_chunk,
+    CHUNK_END, CHUNK_START, active_chunk, chunk_resources, chunk_starts, input_iteration, loop_nodes,
+    release_loop_outputs, repeat_chunk,
 )
 from .diagnostics import MemoryDiagnostics
 from .engine import reference_windows
-from .latent import apply_placements
+from .latent import apply_placements, restore_protected_latent
 from .nodes import CATEGORY, backed, input_descriptors, placements_input
-from .preview import PreviewSession
+from .preview import PreviewSession, TinyVAEPreviewSession
 from .timeline import Chunk, FPS, Timeline, chunk_window
 
 
@@ -50,16 +52,16 @@ def reference_inputs():
         for group, prefix, _, types, count in REFS]
 
 
-def store_references(cls, refs, *, workspace=None, prefix=None):
-    descriptors = input_descriptors(cls) if workspace is None else {}
+def store_references(cls, refs, *, temporary=False):
+    descriptors = input_descriptors(cls) if not temporary else {}
     files, consumed = {}, []
     for group, _, kind, _, _ in REFS:
         for name, source in (refs.get(group) or {}).items():
             field = f"{group}.{name}"
-            if workspace is None:
+            if not temporary:
                 files[field] = backed(source, kind, descriptors, field)
             else:
-                files[field] = file_backed(source, kind, workspace=workspace, name=f"{prefix}-{name}")
+                files[field] = file_backed(source, kind, temporary=True)
             if source is not None:
                 consumed.append(field)
     if consumed:
@@ -70,34 +72,48 @@ def store_references(cls, refs, *, workspace=None, prefix=None):
 @dataclass
 class ChunkRun:
     timeline: Timeline
-    workspace: object
     preview: PreviewSession
+    draft_previews: dict[str, TinyVAEPreviewSession] = field(default_factory=dict)
     reference_files: dict = field(default_factory=dict)
     next_references: dict = field(default_factory=dict)
     diagnostics: MemoryDiagnostics = field(default_factory=MemoryDiagnostics)
-    segments: list[VideoSegment] = field(default_factory=list)
+    chunk_files: set[FileKey] = field(default_factory=set)
     previous: object = None
-    written: int = 0
-    movie: Path | None = None
+    movie: MovieWriter = field(init=False)
+    finished: bool = False
+
+    def __post_init__(self):
+        self.movie = MovieWriter(get_cache().allocate("movie", ".mp4"), FPS)
+
+    @property
+    def written(self):
+        return self.movie.frames
+
+    def discard_chunks(self, keep=()):
+        for ref in self.chunk_files.difference(keep):
+            if ref.store.discard(ref):
+                self.chunk_files.remove(ref)
 
     def close(self):
-        # Prompt teardown also runs after Stop. The workspace remains locked
-        # until this callback has finished publishing the partial movie.
-        stopped = self.movie is None
-        movie = self.movie
+        # Prompt teardown also runs after Stop and publishes the partial movie.
+        stopped = not self.finished
+        movie = self.movie.path if self.written else None
         saved = False
-        if stopped and self.segments:
+        if stopped:
             try:
-                temporary = assemble_movie(self.workspace, self.segments)
-                folder, name, counter, _, _ = folder_paths.get_save_image_path(
-                    "video/MNodes-partial", folder_paths.get_output_directory())
-                destination = Path(folder) / f"{name}_{counter:05}_.mp4"
-                movie = Path(shutil.move(temporary, destination))
-                saved = True
-                logging.info("[MNodes H3] Saved partial video with %s frames to %s", self.written, movie)
+                self.movie.close()
+                if movie is not None:
+                    folder, name, counter, _, _ = folder_paths.get_save_image_path(
+                        "video/MNodes-partial", folder_paths.get_output_directory())
+                    destination = Path(folder) / f"{name}_{counter:05}_.mp4"
+                    movie = Path(shutil.copyfile(movie, destination))
+                    saved = True
+                    logging.info("[MNodes H3] Saved partial video with %s frames to %s", self.written, movie)
             except Exception:
                 logging.exception("[MNodes H3] Could not save the partial video")
         self.preview.close(movie, self.written, stopped=stopped, saved=saved)
+        for preview in self.draft_previews.values():
+            preview.finish(stopped=stopped)
 
 
 @dataclass
@@ -106,6 +122,7 @@ class ChunkIteration:
     opener: str
     index: int
     chunk: Chunk
+    protected_audio: dict[str, list[tuple[int, int, torch.Tensor]]] = field(default_factory=dict)
 
 
 @contextmanager
@@ -153,10 +170,8 @@ class H3ChunkStart(io.ComfyNode):
             if len(matches) != 1 or matches[0][1] != {opener}:
                 raise ValueError("Connect this H3 Chunk Start through the processing graph to exactly one H3 Chunk End.")
             timeline = Timeline(frame_count, chunk_frames)
-            # Keep the workspace leased until the native graph finishes or is interrupted.
-            workspace = resources.enter_context(get_cache().scratch("h3-generation"))
-            preview = PreviewSession(str(prompt.get_display_node_id(matches[0][0])), workspace)
-            run = ChunkRun(timeline, workspace, preview)
+            preview = PreviewSession(str(prompt.get_display_node_id(matches[0][0])))
+            run = ChunkRun(timeline, preview)
             resources.callback(run.close)
             preview.publish()
             state = run, 0
@@ -185,6 +200,7 @@ class H3ApplyPlacements(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(node_id="MNodesH3ApplyPlacements", display_name="H3 Apply Placements", category=CATEGORY,
             description="Apply a timeline placement chain to the current chunk's conditioning and latent.",
+            not_idempotent=True,
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
             inputs=[io.Conditioning.Input("positive"), io.Latent.Input("latent"), placements_input(),
                     io.Vae.Input("video_vae", optional=True), io.Vae.Input("audio_vae", optional=True)],
@@ -199,8 +215,27 @@ class H3ApplyPlacements(io.ComfyNode):
             video = latent["samples"].unbind()[0]
             config = SimpleNamespace(video_vae=video_vae, audio_vae=audio_vae,
                                      width=video.shape[-1] * 16, height=video.shape[-2] * 16)
-            positive, latent = apply_placements(config, iteration.chunk, placements, positive, latent)
+            protected_audio = []
+            positive, latent = apply_placements(config, iteration.chunk, placements, positive, latent,
+                                                protected_audio=protected_audio)
+            if protected_audio:
+                iteration.protected_audio[str(cls.hidden.unique_id)] = protected_audio
         return io.NodeOutput(positive, latent)
+
+
+class H3RestoreProtectedLatent(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="MNodesH3RestoreProtectedLatent", display_name="H3 Restore Protected Latent",
+            category=CATEGORY, description="Restore protected video and audio from the original latent "
+                "between samplers. Editable regions continue from the first sampler's output.",
+            inputs=[io.Latent.Input("original", tooltip="The latent from before the first sampler."),
+                    io.Latent.Input("sampled", tooltip="The first sampler's output at the split sigma.")],
+            outputs=[io.Latent.Output("latent")])
+
+    @classmethod
+    def execute(cls, original, sampled):
+        return io.NodeOutput(restore_protected_latent(original, sampled))
 
 
 class H3ChunkLatent(io.ComfyNode):
@@ -248,6 +283,28 @@ def refinement_model(model, chunk):
     return patched
 
 
+def _write_decoded_chunk(cls, iteration, images, audio, *, skip_context=False, audio_start=0):
+    prompt, node_id = cls.hidden.dynprompt, str(cls.hidden.unique_id)
+    run, current = iteration.run, iteration.chunk
+    count = current.emit_end - current.start
+    with stage(iteration, "write chunk video"):
+        if len(images) < count:
+            raise ValueError("Video VAE decoded fewer frames than the chunk requires.")
+        if isinstance(audio, dict) and iteration.protected_audio and input_iteration(prompt, node_id, "audio") is iteration:
+            audio_node = prompt.get_node(node_id)["inputs"]["audio"][0]
+            ancestors = loop_nodes(prompt, iteration.opener, audio_node)
+            spans = [span for key, ranges in iteration.protected_audio.items() if key in ancestors for span in ranges]
+            if spans:
+                audio = restore_protected_audio(audio, spans, count, FPS)
+        elif audio is not None and not isinstance(audio, dict):
+            audio = read_audio_window(audio, audio_start, count)
+        path = get_cache().allocate("decoded-chunk", ".mkv")
+        run.chunk_files.add(path)
+        write_segment(path, images[:count], audio)
+    offset = current.emit_start - current.start if skip_context else 0
+    return InputImpl.VideoFromFile(str(path), start_time=offset / FPS, duration=(count - offset) / FPS)
+
+
 class H3WriteChunkVideo(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -262,61 +319,62 @@ class H3WriteChunkVideo(io.ComfyNode):
 
     @classmethod
     def execute(cls, images, audio=None):
-        iteration = active_chunk(cls.hidden.dynprompt, cls.hidden.unique_id)
-        run, current = iteration.run, iteration.chunk
-        count = current.emit_end - current.start
-        with stage(iteration, "write chunk video"):
-            if len(images) < count:
-                raise ValueError("Video VAE decoded fewer frames than the chunk requires.")
-            images = images[:count]
-            if audio is not None and not isinstance(audio, dict):
-                audio = read_audio_window(audio, current.start, count)
-            path = run.workspace / f"chunk-{current.index:04}.mkv"
-            write_segment(path, images, audio)
-        return io.NodeOutput(InputImpl.VideoFromFile(str(path), duration=count / FPS))
+        prompt, node_id = cls.hidden.dynprompt, str(cls.hidden.unique_id)
+        iteration = active_chunk(prompt, node_id)
+        return io.NodeOutput(_write_decoded_chunk(cls, iteration, images, audio, audio_start=iteration.chunk.start))
 
 
 class H3ChunkEnd(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         return io.Schema(node_id=CHUNK_END, display_name="H3 Chunk End", category=CATEGORY,
-            description="Preview and stitch the supplied chunk, then hand connected references to the next H3 Chunk Start.",
+            description="Encode and stitch the new frames of a decoded chunk, then pass references to the next H3 Chunk Start.",
             enable_expand=True, not_idempotent=True,
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt, io.Hidden.execution_list],
-            inputs=[io.Video.Input("chunk"), *reference_inputs()], outputs=[io.Video.Output("video")])
+            inputs=[io.Image.Input("images", tooltip="Decoded frames for this chunk, including any overlap and padding."),
+                    io.MultiType.Input("audio", types=[io.Audio, io.Custom("MN_AUDIO")], optional=True,
+                        tooltip="Audio for this chunk, starting at its first decoded frame, including overlap."),
+                    *reference_inputs()], outputs=[io.Video.Output("video")])
 
     @classmethod
-    def execute(cls, chunk, **refs):
+    def execute(cls, images, audio=None, **refs):
         end = str(cls.hidden.unique_id)
         prompt = cls.hidden.dynprompt
         iteration = active_chunk(prompt, end)
         run, current = iteration.run, iteration.chunk
         contained = loop_nodes(prompt, iteration.opener, end)
-        with stage(iteration, "record movie segment"):
+        chunk = _write_decoded_chunk(cls, iteration, images, audio, skip_context=True)
+        with stage(iteration, "append to movie"):
             segment = video_segment(chunk, run.timeline.total_frames - run.written)
-            run.segments.append(segment)
-            run.written += segment.count
+            run.movie.append(segment)
             run.previous = chunk
             more = run.written < run.timeline.total_frames
         if more:
             with stage(iteration, "store next chunk references"):
-                run.next_references = store_references(cls, refs, workspace=run.workspace,
-                    prefix=f"ref-{iteration.index:04}")
+                run.next_references = store_references(cls, refs, temporary=True)
         chunk_resources.get().active.pop(iteration.opener)
         release_loop_outputs(cls, contained - {end})
         run.diagnostics.record("chunk tensors released", current)
         if more:
-            run.preview.append(segment, iteration.index)
+            cache = get_cache()
+            keep = {cache.identify(segment.path)}
+            for ref in run.next_references.values():
+                if ref is not None:
+                    keep.add(cache.identify(source_file(ref.source if isinstance(ref, FrameRef) else ref)[0]))
+            run.discard_chunks(keep)
+            run.preview.completed(run.movie.path, run.written)
             if comfy.memory_management.aimdo_enabled:
                 comfy.model_prefetch.cleanup_prefetch_queues()
                 comfy.model_management.reset_cast_buffers()
                 comfy_aimdo.model_vbar.vbars_reset_watermark_limits()
             graph, output = repeat_chunk(prompt, iteration.opener, end, run, iteration.index + 1, contained)
             return io.NodeOutput(output, expand=graph)
-        with stage(iteration, "assemble movie"):
-            run.movie = assemble_movie(run.workspace, run.segments)
-        return io.NodeOutput(InputImpl.VideoFromFile(str(run.movie)))
+        with stage(iteration, "finalize movie"):
+            run.movie.close()
+            run.finished = True
+            run.discard_chunks()
+        return io.NodeOutput(InputImpl.VideoFromFile(str(run.movie.path)))
 
 
 NODES = [H3ChunkStart, H3ChunkLatent,
-         H3ApplyPlacements, H3WriteChunkVideo, H3ChunkEnd]
+         H3ApplyPlacements, H3RestoreProtectedLatent, H3WriteChunkVideo, H3ChunkEnd]

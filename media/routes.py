@@ -8,16 +8,20 @@ from pathlib import Path
 from aiohttp import web
 import av
 
-from .cache import reusable_files
+from .audio import prepare_audio
+from .cache import preview_writes, reusable_files
 from .downloads import AUTO_SOURCE, PREVIEW_MAX_HEIGHT
 from .geometry import geometry
 from .image import image_info, image_preview
 from .paths import list_media, resolve_media
+from .preview_stream import preview_stream_url, register_preview_stream
 from .video import inspect_source, output_frame_file
-from ..workflow.cache import image_preview_requests, loader_requests
+from .windows import sound_info
+from ..workflow.cache import audio_preview_request, image_preview_requests, loader_requests
 
 
 def register_routes(server):
+    register_preview_stream(server)
     frame_slots = asyncio.Semaphore(1)
     frame_jobs = {}
 
@@ -59,7 +63,7 @@ def register_routes(server):
                 try:
                     result = await preview(function, request, slots) if slots else await asyncio.to_thread(function, request.query)
                     if file:
-                        return web.FileResponse(result, headers={"Cache-Control": "no-store"})
+                        return web.FileResponse(resolve_media(result), headers={"Cache-Control": "no-store"})
                     return web.json_response(result)
                 except InterruptedError:
                     return web.Response(status=499)
@@ -90,10 +94,9 @@ def register_routes(server):
     def video_metadata(query):
         info = inspect_source(query.get("source", ""), query.get("cookies", ""), query.get("video_source", AUTO_SOURCE))
         return {"duration": info["duration"], "fps": info["fps"], "width": info["width"], "height": info["height"],
-                "playback": info.get("playback", ""), "playback_audio": info.get("playback_audio", ""),
+                **{field: preview_stream_url(info.get(field, "")) for field in ("playback", "playback_audio", "hls", "hls_rendition")},
                 "playback_has_audio": info.get("playback_has_audio"),
-                "has_audio": info.get("has_audio"), "hls": info.get("hls", ""),
-                "hls_rendition": info.get("hls_rendition", ""), "hls_has_audio": info.get("hls_has_audio", False),
+                "has_audio": info.get("has_audio"), "hls_has_audio": info.get("hls_has_audio", False),
                 "prefer_hls": info.get("prefer_hls", False),
                 "video_sources": info["video_sources"], "audio_sources": info["audio_sources"],
                 "preview_max_height": PREVIEW_MAX_HEIGHT}
@@ -106,7 +109,11 @@ def register_routes(server):
                   "cookies_file": query.get("cookies", ""), "megapixels": megapixels, "format": format,
                   "video_source": query.get("video_source", AUTO_SOURCE),
                   **dict(zip(("crop_x", "crop_y", "crop_width", "crop_height"), crop))}
-        with reusable_files(loader_requests("MNodesLoadVideo", inputs)):
+        with preview_writes(), reusable_files(loader_requests("MNodesLoadVideo", inputs)):
+            if source.lower().startswith(("http://", "https://")):
+                info = inspect_source(source, inputs["cookies_file"], inputs["video_source"])
+                if not (info.get("playback") or info.get("hls")):
+                    raise ValueError("No browser-playable stream was found.")
             return output_frame_file(source, inputs["trim_start"], inputs["trim_end"], crop, megapixels, format,
                                      query.get("end") == "1", inputs["cookies_file"], cancelled,
                                      video_source=inputs["video_source"])
@@ -117,6 +124,16 @@ def register_routes(server):
 
     @route("/mnodes/media/image-preview", file=True)
     def image_view(query):
-        with reusable_files(image_preview_requests(query.get("source", ""))):
+        with preview_writes(), reusable_files(image_preview_requests(query.get("source", ""))):
             return image_preview(query.get("source", ""))
+
+    @route("/mnodes/media/audio-info")
+    def audio_metadata(query):
+        return sound_info(query.get("source", ""), int(query.get("stream", 0)))
+
+    @route("/mnodes/media/audio-preview", file=True)
+    def audio_preview(query):
+        source, stream = query.get("source", ""), int(query.get("stream", 0))
+        with preview_writes(), reusable_files({"audio-trim": audio_preview_request(source, stream)}):
+            return prepare_audio(source, stream_index=stream)
 

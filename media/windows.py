@@ -1,7 +1,7 @@
 """Read bounded media windows without writing reference-window cache files."""
 
 import math
-from pathlib import Path
+import os
 import av
 import numpy as np
 import torch
@@ -23,7 +23,7 @@ def source_file(source):
     elif hasattr(source, "get_stream_source"):
         offset, duration = source.get_active_trim_window()
         source = source.get_stream_source()
-    if not isinstance(source, (str, Path)):
+    if not isinstance(source, (str, os.PathLike)):
         raise ValueError("Use an MNodes loader to provide file-backed video or audio.")
     return resolve_media(source), offset, duration
 
@@ -35,12 +35,14 @@ def video_info(source):
     return info
 
 
-def sound_info(source):
+def sound_info(source, stream_index=0):
     path, offset, limit = source_file(source)
     with av.open(str(path)) as container:
         if not container.streams.audio:
             raise ValueError("The source has no audio stream.")
-        stream = container.streams.audio[0]
+        if not 0 <= stream_index < len(container.streams.audio):
+            raise ValueError("The selected audio stream does not exist.")
+        stream = container.streams.audio[stream_index]
         duration = float(stream.duration * stream.time_base) if stream.duration is not None else (container.duration or 0) / av.time_base
         if duration <= 0:
             raise ValueError("The audio has no known duration.")
@@ -94,15 +96,28 @@ def read_video_window(source, start_frame, count, width=None, height=None, fps=2
     return images
 
 
+def _decode_audio(path, start, duration, channels):
+    args = ["-ss", str(start), "-i", str(path), "-map", "0:a:0"]
+    if duration is not None:
+        args.extend(["-t", str(duration)])
+    data = run_ffmpeg([*args, "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"], capture=True)
+    samples = np.frombuffer(data, dtype="<f4").copy().reshape(-1, channels).T
+    return torch.from_numpy(samples).unsqueeze(0)
+
+
+def read_audio(source):
+    info = sound_info(source)
+    path, offset, duration = source_file(source)
+    wave = _decode_audio(path, offset, duration or None, info["channels"])
+    return {"waveform": wave, "sample_rate": info["sample_rate"]}
+
+
 def read_audio_window(source, start_frame, count, fps=24, *, info=None):
     info = sound_info(source) if info is None else info
     rate = info["sample_rate"]
     first, last = round(start_frame * rate / fps), round((start_frame + count) * rate / fps)
     path, offset, _ = source_file(source)
-    data = run_ffmpeg(["-ss", str(offset + first / rate), "-i", str(path), "-map", "0:a:0", "-t", str((last - first) / rate),
-        "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"], capture=True)
-    samples = np.frombuffer(data, dtype="<f4").copy().reshape(-1, info["channels"]).T
-    wave = torch.from_numpy(samples).unsqueeze(0)
+    wave = _decode_audio(path, offset + first / rate, (last - first) / rate, info["channels"])
     wave = F.pad(wave[..., :last-first], (0, max(0, last-first-wave.shape[-1])))
     return {"waveform": wave, "sample_rate": rate}
 

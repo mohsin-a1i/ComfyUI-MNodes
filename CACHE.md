@@ -1,44 +1,29 @@
-# Cache
+﻿# Cache
 
-All temporary files live directly in `ComfyUI/input/cache`. There are no subdirectories, hidden filenames, or cache format versions. `index.json` records published results, sources, settings, dependencies, reuse signatures, and temporary workspaces. Its revision counter invalidates ComfyUI loader outputs when retained media is removed.
+The media adapter in `media/cache.py` returns a file key when it reserves a temporary file or publishes a reusable result. `input/cache/index.json` maps each key to a filename. Filenames describe purpose. A short number is only used to avoid a collision. Media nodes keep the key and resolve a path when calling FFmpeg, PyAV, native ComfyUI video APIs, or the HTTP file server.
+
+| Cached files | Example names | Purpose |
+| --- | --- | --- |
+| Source and edited video | `source-video.mkv`, `edited-source-video.mkv` | A downloaded or ingested clip and its trimmed, resized, or formatted output |
+| Boundary frames | `source-video-first-frame.png`, `source-video-last-frame.png` | Load Video outputs and thumbnails when the source can be streamed |
+| Images and previews | `source-image.png`, `edited-source-image.png`, `source-image-preview.png` | Ingested IMAGE data, cropped output, and browser format conversion when needed |
+| Video conversion | `tensor-batch-video.mkv` | Reusable FFV1 video from an IMAGE batch, with optional float PCM audio |
+| Audio and masks | `source-audio.wav`, `edited-source-audio.wav`, `source-mask.png`, `source-mask.mkv` | Ingested audio, trimmed or extracted tracks, static masks, and temporal masks |
+| Temporary inputs and diagnostics | `encoded-source-video.mkv`, `encoder-log.log` | Files used during encoding. Reusable results start with a temporary index entry at their final filename |
+| Download fragments | `video-download/` | One indexed staging directory for yt-dlp's variable filenames and partial downloads. Removed after a successful fetch |
+| Generated video | `movie.mp4`, `decoded-chunk.mkv` | Growing H3 movie and decoded working chunks used for trimming and references |
+| Temporary references | `image-reference.png`, `video-reference.mkv`, `audio-reference.wav`, `mask-reference.mkv` | Media supplied as tensors inside H3 |
+| Sampling preview | `draft-preview.mp4` | Current TinyVAE preview, retired when replaced |
+| Index | `index.json`, `index.pending` | Current index and its atomic replacement |
 
 ## Lifetime
 
-Cleanup runs once, before a workflow containing MNodes starts and before ComfyUI checks cached node outputs:
+The index records temporary files before writing begins, so an abrupt exit leaves paths that the next workflow can clean up. Before a workflow starts, MNodes removes only indexed temporary files and obsolete cached results. It keeps valid results needed by that workflow and leaves untracked files alone. Legacy indexed results remain reusable through their recorded filenames.
 
-1. Match the upcoming loader, placement, and reference inputs to media reuse signatures.
-2. Validate matching files and their dependencies. Keep valid matches and explicitly selected cache sources.
-3. Remove other results, inactive work, and unused locks. Active writers are protected. Windows files held open are retried on a later sweep.
+Workflow generation files use the same adapter as the loaders. H3 retires decoded chunks when the loop no longer references them. On Stop or a handled failure, H3 can finalize the growing movie and save a partial copy in `output/video`.
 
-Success, failure, and Stop keep the working chunks. On early prompt end, the playback and assembly use the same trimmed clips to export a partial MP4 into `output/video`. Generation data is never resumed or reused between runs. User originals outside the cache, uploads in `input/image`, and saved files in `output` are unaffected by cache cleanup.
+A browser thumbnail build can overlap workflow startup. Its current files are listed under `locks` in the index while the build runs. In-process locks serialize index updates and duplicate builds.
 
-## Files
+## Remote video
 
-`<key>` is a content/settings hash. `work-<id>-` groups temporary files without a directory.
-
-| Filename / operation | Purpose |
-| --- | --- |
-| `<key>.png` / ingest-image | Single image tensor saved to disk |
-| `<key>.png` or `.mkv` / ingest-mask | 16-bit static or temporal mask |
-| `<key>.png` / image-crop | Processed image shared by Load Image and its consumers |
-| `<key>.png` / image-preview | Browser fallback for formats such as TIFF; common formats use originals |
-| `<key>.png` / video-frame | Processed first/last frame, shared by preview and output |
-| `<key>.mkv` / ingest-video-rgb16, ingest-encoded-video, ingest-native-video | Tensor, encoded stream, or native video saved to disk |
-| `<key>.mkv` / download-video | Downloaded URL section |
-| `<key>.mkv` / video-trim-crop | Processed video output |
-| `<key>.wav` / ingest-audio | Waveform saved for file-backed references and placements |
-| `work-<id>-*` | Pending results, encoder logs, downloader fragments, and cookie copies |
-| `work-<id>-chunk-<number>.mkv` | Decoded H3 chunk shared by trim selections, loop references, and assembly |
-| `work-<id>-ref-<iteration>-<slot>.png/.wav/.mkv`, `work-<id>-place-*.png/.wav/.mkv` | In-memory media produced inside the loop and used as a reference or placement. File-backed selections reuse their source |
-| `work-<id>-preview-<session>-chunk-<number>.mp4` | Browser playback of a completed segment |
-| `work-<id>-preview-<session>-draft-0.mp4`, `...-1.mp4` | Two alternating silent TinyVAE drafts, with atomic pending replacements |
-| `work-<id>-movie.mp4` | Temporary assembled movie |
-| `index.json`, `mnodes-index.pending`, `lock-*.lock` | Atomic index updates and writer coordination |
-
-## Reuse
-
-A cache key includes operation, output type, source fingerprints, and effective settings or tensor content. Identical tensor inputs share one ingestion result. Equivalent crops share their processed file. Unchanged browser-compatible media uses its original file. Lookup validates the result and its sources before reuse.
-
-Video boundary frames use FFmpeg with the output crop, resize, and FPS filters. The thumbnail route reads from the source rendition directly, and remote workflow runs extract their frame outputs from the processed local clip. Load Video reuses matching PNGs. Remote video playback streams in the browser. H3 reference windows, selected chunk frames, and outpainting use the existing media files.
-
-Locks serialize writers and protect active work during cleanup. Reading an existing file does not require its writer lock; producing a preview does. Publication atomically replaces a pending result. All remaining work files wait for the next workflow-start sweep.
+Load Video downloads video only when the node executes in a workflow. The browser uses direct or HLS playback. Remote thumbnails appear after playback starts. Load Video reuses matching stream frames before contacting the stream, including when saved trim timestamps differ only by display rounding. If no matching stream frame exists and direct extraction fails, the workflow extracts the frame from the processed local clip. MNodes uses the selected cookies file directly for authentication. Changes to that file do not invalidate cached video or frames.

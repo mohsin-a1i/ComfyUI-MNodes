@@ -51,12 +51,12 @@ class MediaInputTests(MediaTestCase):
     def test_mask_spills_preserve_grays_and_single_frame_broadcast(self):
         mask = torch.full((1,32,64),.4)
         path = ingest_mask(mask)
-        self.assertEqual(path.suffix,".png")
+        self.assertEqual(path.path.suffix,".png")
         values = read_mask_window(path,20,4,64,32)
         self.assertTrue(torch.allclose(values,torch.full_like(values,.4),atol=1/65535))
         temporal = torch.arange(5).view(5,1,1).expand(5,32,64).float()/4
         path = ingest_mask(temporal)
-        self.assertEqual(path.suffix,".mkv")
+        self.assertEqual(path.path.suffix,".mkv")
         with av.open(str(path)) as container:
             self.assertEqual(container.streams.video[0].format.name,"gray16le")
         values = read_mask_window(path,0,5,64,32)
@@ -65,7 +65,7 @@ class MediaInputTests(MediaTestCase):
     def test_file_sources_are_reused_and_identical_tensors_encode_once(self):
         frames = torch.zeros(22,32,64,3)
         path = file_backed(frames,"video")
-        with patch("mnodes_test.media.ingest.subprocess.Popen",side_effect=AssertionError("encoded twice")):
+        with patch("mnodes_test.media.ingest.run_media_process",side_effect=AssertionError("encoded twice")):
             self.assertEqual(file_backed(frames,"video"),path)
         native = InputImpl.VideoFromFile(str(path))
         self.assertIs(file_backed(native,"video"),native)
@@ -74,7 +74,7 @@ class MediaInputTests(MediaTestCase):
         prompt = {"1":{"class_type":"ExampleImages","inputs":{"setting":1}},
                   "2":{"class_type":"MNodesH3PlaceVideo","inputs":{"video":["1",0],"start_frame":1,"mode":"protect"}}}
         descriptor = loader_inputs(prompt,"2")["video"]
-        path = file_backed(torch.zeros(22,32,64,3),"video",ingest_requests("video",descriptor))
+        path = file_backed(torch.zeros(22,32,64,3),"video",ingest_requests("video",descriptor)).path
         queue = types.SimpleNamespace(get_current_queue_volatile=lambda: ([(0,"run",prompt)],[]))
         workflow = WorkflowCache(types.SimpleNamespace(prompt_queue=queue))
         workflow.on_prompt_start("run")

@@ -6,7 +6,7 @@ import av
 import numpy as np
 import torch
 
-from .cache import get_cache
+from .cache import FileKey, get_cache
 from .geometry import geometry
 from .ffmpeg import geometry_filters, run_ffmpeg
 from .paths import resolve_media
@@ -23,7 +23,7 @@ def image_source(source, *, target=None):
             raise ValueError("Image input must contain one RGB or RGBA image.")
         image = source[0].detach().to(device="cpu", dtype=torch.float32).clamp(0, 1)
         pixels = (image.numpy() * 255).round().astype(np.uint8)
-        def write(target, _workspace=None):
+        def write(target):
             run_ffmpeg(["-f", "rawvideo", "-pix_fmt", "rgba" if pixels.shape[-1] == 4 else "rgb24",
                 "-s", f"{pixels.shape[1]}x{pixels.shape[0]}", "-i", "pipe:0", "-frames:v", "1", target],
                 input_data=pixels.tobytes())
@@ -32,7 +32,7 @@ def image_source(source, *, target=None):
             return target
         key = hashlib.sha256(pixels.tobytes() + repr(pixels.shape).encode()).hexdigest()
         return get_cache().build("ingest-image", ".png", write, content=key)
-    return resolve_media(source)
+    return source if isinstance(source, FileKey) else resolve_media(source)
 
 
 def image_info(source):
@@ -49,7 +49,7 @@ def image_preview(source):
     if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
         return path
     return get_cache().build("image-preview", ".png",
-        lambda target, workspace: run_ffmpeg(["-i", path, "-frames:v", "1", "-pix_fmt", "rgba", target]), sources=[path])
+        lambda target: run_ffmpeg(["-i", path, "-frames:v", "1", "-pix_fmt", "rgba", target]), sources=[path])
 
 
 def prepare_image(source, crop, megapixels=0, format="none"):
@@ -58,7 +58,7 @@ def prepare_image(source, crop, megapixels=0, format="none"):
     size = geometry(info["width"], info["height"], crop, megapixels, format)
     if size["left"] == size["top"] == 0 and (size["width"], size["height"]) == (info["width"], info["height"]):
         return path, path
-    def write(target, workspace):
+    def write(target):
         run_ffmpeg(["-i", path, "-frames:v", "1", "-vf", ",".join(geometry_filters(size)), "-pix_fmt", "rgba", target])
     return path, get_cache().build("image-crop", ".png", write, sources=[path], settings=size)
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from support import MediaTestCase
 import av
 import torch
+from comfy.nested_tensor import NestedTensor
 from comfy_extras import nodes_minimax_h3 as native
 from comfy_extras.nodes_primitive import Int
 from comfy_api.latest import InputImpl
@@ -19,11 +20,12 @@ import nodes
 from server import PromptServer
 
 from mnodes_test.media.cache import get_cache
-from mnodes_test.media.generation import VideoSegment, assemble_movie, preview_segment, video_segment, write_segment
+from mnodes_test.media.generation import MovieWriter, VideoSegment, video_segment, write_segment
 from mnodes_test.media.ingest import file_backed, ingest_mask, ingest_video
 from mnodes_test.minimax import engine, nodes as h3nodes
-from mnodes_test.minimax.chunk_nodes import ChunkRun, H3ChunkEnd, H3ChunkStart
-from mnodes_test.minimax.preview import PreviewSession, preview_states
+from mnodes_test.minimax.chunk_nodes import (ChunkIteration, ChunkRun, H3ApplyPlacements, H3ChunkEnd,
+                                           H3ChunkStart, H3RestoreProtectedLatent, H3WriteChunkVideo)
+from mnodes_test.minimax.preview import PreviewSession, TinyVAEPreviewSession, preview_states, with_sampling_preview
 from mnodes_test.video.reference import MNodesTrimVideoReference
 from mnodes_test.media.windows import read_audio_window, read_video_window
 from mnodes_test.minimax.latent import add_guides, apply_placements, compose_latent, reduce_mask
@@ -52,6 +54,22 @@ class AudioVAE:
 
 
 class H3Tests(MediaTestCase):
+    def test_split_sampler_restores_only_fully_protected_video_and_audio(self):
+        video = torch.zeros(1, 2, 3, 1, 1)
+        audio = torch.ones(1, 2, 1, 3)
+        masks = NestedTensor((torch.tensor([0, 0.5, 1]).reshape(1, 1, 3, 1, 1),
+                              torch.tensor([1, 0, 1]).reshape(1, 1, 1, 3)))
+        original = {"samples": NestedTensor((video, audio)), "noise_mask": masks}
+        partial = {"samples": NestedTensor((video + 7, audio + 7)), "batch_index": [0]}
+
+        result = H3RestoreProtectedLatent.execute(original, partial)[0]
+        output_video, output_audio = result["samples"].unbind()
+        torch.testing.assert_close(output_video[0, 0, :, 0, 0], torch.tensor([0., 7., 7.]))
+        torch.testing.assert_close(output_audio[0, 0, 0], torch.tensor([8., 1., 8.]))
+        self.assertIs(result["noise_mask"], masks)
+        self.assertEqual(result["batch_index"], [0])
+        self.assertIs(H3RestoreProtectedLatent.execute({"samples": original["samples"]}, partial)[0], partial)
+
     def start_chunk_resources(self):
         events = []
         server = SimpleNamespace(send_sync=lambda event, state: events.append((event, state)))
@@ -61,6 +79,38 @@ class H3Tests(MediaTestCase):
         begin_chunk_resources()
         self.addCleanup(end_chunk_resources)
         return events
+
+    def test_chunk_writer_restores_protected_audio_at_its_timeline_position(self):
+        self.start_chunk_resources()
+        timeline = Timeline(31, 22)
+        chunk = chunk_window(timeline, 1, 17, 22)
+        iteration = ChunkIteration(ChunkRun(timeline, None), "start", 1, chunk)
+        chunk_resources.get().active["start"] = iteration
+        prompt = DynamicPrompt({
+            "start": {"class_type": "MNodesH3DraftChunkStart", "inputs": {}},
+            "apply": {"class_type": "MNodesH3ApplyPlacements", "inputs": {"latent": ["start", 2]}},
+            "decode": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["apply", 1]}},
+            "write": {"class_type": "MNodesH3WriteChunkVideo", "inputs": {"audio": ["decode", 0]}},
+        })
+
+        class ChunkAudioVAE(AudioVAE):
+            audio_sample_rate = 24000
+
+        source = torch.arange(25000, dtype=torch.float32)[None, None, :] / 30000
+        audio_file = file_backed({"waveform": source, "sample_rate": 24000}, "audio")
+        placement = Placement("audio", 3, audio_file, mode="protect", duration=25)
+        latent = native._empty_av_latent(64, 32, 22)[0]
+        with patch.object(H3ApplyPlacements, "hidden", SimpleNamespace(unique_id="apply", dynprompt=prompt)):
+            H3ApplyPlacements.execute([[torch.zeros(1), {}]], latent, (placement,), audio_vae=ChunkAudioVAE())
+        # A different branch's placement must not replace this decoded audio.
+        iteration.protected_audio["unrelated"] = [(0, 24000, torch.zeros(1, 2, 14000))]
+        generated = {"waveform": torch.full((1, 2, 14000), -.5), "sample_rate": 24000}
+        with patch.object(H3WriteChunkVideo, "hidden", SimpleNamespace(unique_id="write", dynprompt=prompt)):
+            video = H3WriteChunkVideo.execute(torch.zeros(22, 32, 64, 3), generated)[0]
+        written = read_audio_window(video, 0, 14)["waveform"]
+        torch.testing.assert_close(written[..., :11000], source[..., 14000:].expand(1, 2, -1))
+        self.assertTrue(torch.all(written[..., 11000:] == -.5))
+        self.assertTrue(torch.all(generated["waveform"] == -.5))
 
     def test_new_run_invalidates_chunk_outputs_only(self):
         classes = {node.GET_SCHEMA().node_id: node for node in (Int, H3ChunkStart)}
@@ -87,15 +137,14 @@ class H3Tests(MediaTestCase):
     def test_chunk_end_hands_off_the_last_emitted_frame(self):
         graph = {
             "1": {"class_type": "MNodesH3DraftChunkStart", "inputs": {"frame_count": 15, "chunk_frames": 5}},
-            "2": {"class_type": "ExampleWriter", "inputs": {"length": ["1", 2]}},
-            "3": {"class_type": "MNodesTrimVideoReference",
-                  "inputs": {"video": ["2", 0], "start_frame": -1, "frame_count": 1}},
-            "4": {"class_type": "MNodesH3ChunkEnd", "inputs": {"chunk": ["2", 0], "ref_images.ref_image_0": ["3", 0]}},
+            "2": {"class_type": "ExampleDecoder", "inputs": {"length": ["1", 2]}},
+            "3": {"class_type": "ExampleLastFrame", "inputs": {"images": ["2", 0]}},
+            "4": {"class_type": "MNodesH3ChunkEnd", "inputs": {"images": ["2", 0], "ref_images.ref_image_0": ["3", 0]}},
         }
         initial = file_backed(torch.zeros(1, 32, 32, 3), "image")
         events = self.start_chunk_resources()
         starts, references, preview = [], [], None
-        for iteration, value in enumerate((0.25, 0.5, 0.75)):
+        for iteration, value in enumerate((64 / 255, 128 / 255, 192 / 255)):
             opener = next(key for key, node in graph.items() if node["class_type"] == "MNodesH3DraftChunkStart")
             closer = next(key for key, node in graph.items() if node["class_type"] == "MNodesH3ChunkEnd")
             prompt = DynamicPrompt(graph)
@@ -110,36 +159,80 @@ class H3Tests(MediaTestCase):
 
             frames = torch.zeros(5, 32, 32, 3)
             frames[-1] = value
-            preview = InputImpl.VideoFromFile(str(ingest_video(frames, 24)))
-            last = MNodesTrimVideoReference.execute(preview, -1, 1)[0]
+            run = chunk_resources.get().active[opener].run
             with patch.object(H3ChunkEnd, "hidden", end_hidden), \
                     patch("mnodes_test.minimax.chunk_nodes.release_loop_outputs"):
-                result = H3ChunkEnd.execute(preview, ref_images={"ref_image_0": last})
+                result = H3ChunkEnd.execute(frames, ref_images={"ref_image_0": frames[-1:]})
             graph = result.expand
+            preview = run.previous
+            self.assertEqual(len(list(get_cache().root.glob("decoded-chunk*.mkv"))), int(graph is not None))
+            self.assertEqual(list(get_cache().root.glob("*.mp4")), [run.movie.path.path])
         self.assertEqual(starts, [1, 6, 11])
-        torch.testing.assert_close(torch.tensor(references), torch.tensor([0, 0.25, 0.5]), atol=1e-4, rtol=0)
+        torch.testing.assert_close(torch.tensor(references), torch.tensor([0, 64 / 255, 128 / 255]), atol=1e-4, rtol=0)
         self.assertIsNone(graph)
         end_chunk_resources()
         self.assertEqual(len(events[-1][1]["clips"]), 1)
         self.assertFalse(events[-1][1]["stopped"])
         self.assertEqual(list((self.root / "output").rglob("*.mp4")), [])
 
+    def test_chunk_end_encodes_decoded_frames_with_or_without_overlap(self):
+        for offset, expected_starts in ((0, [1, 23, 45]), (-5, [1, 18, 35])):
+            with self.subTest(offset=offset), patch("mnodes_test.minimax.chunk_nodes.release_loop_outputs"):
+                events = self.start_chunk_resources()
+                graph = {
+                    "1": {"class_type": "MNodesH3DraftChunkStart",
+                          "inputs": {"frame_count": 48, "chunk_frames": 22, "window_offset": offset}},
+                    "2": {"class_type": "VAEDecode", "inputs": {"samples": ["1", 2]}},
+                    "3": {"class_type": "MNodesH3ChunkEnd", "inputs": {"images": ["2", 0]}},
+                }
+                last = None
+                stitched = 0
+                while graph is not None:
+                    opener = next(key for key, node in graph.items() if node["class_type"] == "MNodesH3DraftChunkStart")
+                    closer = next(key for key, node in graph.items() if node["class_type"] == "MNodesH3ChunkEnd")
+                    prompt = DynamicPrompt(graph)
+                    start_hidden = SimpleNamespace(unique_id=opener, dynprompt=prompt, prompt=None, execution_list=None)
+                    end_hidden = SimpleNamespace(unique_id=closer, dynprompt=prompt, execution_list=None)
+                    with patch.object(H3ChunkStart, "hidden", start_hidden):
+                        previous, start, count = H3ChunkStart.execute(**graph[opener]["inputs"])[:3]
+                    self.assertEqual(start, expected_starts.pop(0))
+                    if last is not None:
+                        tail = MNodesTrimVideoReference.execute(previous, -1, 1)[0]
+                        self.assertAlmostEqual(read_video_window(tail, 0, 1, rgb16=True).mean().item(), last / 64, places=4)
+                    iteration = chunk_resources.get().active[opener]
+                    indices = torch.arange(start - 1, start - 1 + count)
+                    frames = (indices / 64)[:, None, None, None].expand(-1, 32, 32, 3)
+                    audio = file_backed({"waveform": torch.full((1, 1, count * 1000), 0.25), "sample_rate": 24000}, "audio")
+                    run = iteration.run
+                    with patch.object(H3ChunkEnd, "hidden", end_hidden), patch.object(run.movie, "append", wraps=run.movie.append) as append:
+                        result = H3ChunkEnd.execute(images=frames, audio=audio)
+                    segment = append.call_args.args[0]
+                    self.assertEqual(start - 1 + segment.first, stitched)
+                    self.assertEqual(segment.count, run.written - stitched)
+                    stitched = run.written
+                    last = stitched - 1
+                    graph = result.expand
+                    self.assertEqual(len(list(get_cache().root.glob("decoded-chunk*.mkv"))), int(graph is not None))
+                self.assertEqual((stitched, expected_starts), (48, []))
+                waveform = read_audio_window(result[0], 0, stitched)["waveform"]
+                self.assertLess((waveform[..., 2000:-2000] - .25).abs().mean().item(), .02)
+                end_chunk_resources()
+                self.assertFalse(events[-1][1]["stopped"])
+
     def test_incomplete_loop_saves_only_the_selected_clip_ranges(self):
         events = self.start_chunk_resources()
         resources = chunk_resources.get()
-        workspace = resources.enter_context(get_cache().scratch("test-partial-movie"))
-        preview = PreviewSession("end", workspace)
+        preview = PreviewSession("end")
         preview.publish()
-        run = ChunkRun(Timeline(22), workspace, preview)
+        run = ChunkRun(Timeline(22), preview)
         resources.callback(run.close)
         for index, skip in enumerate((0, 2)):
-            path = workspace / f"chunk-{index:04}.mkv"
+            path = get_cache().allocate("decoded-chunk", ".mkv")
             frames = torch.full((5, 32, 32, 3), 0.4 + index * 0.2)
             frames[:skip] = 0
             wave = {"waveform": torch.zeros(1, 2, 5000), "sample_rate": 24000}
             write_segment(path, frames, wave)
-            run.segments.append(VideoSegment(path, skip, len(frames) - skip))
-            run.written += len(frames) - skip
+            run.movie.append(VideoSegment(path, skip, len(frames) - skip))
         end_chunk_resources()
         movie, = (self.root / "output" / "video").glob("MNodes-partial_*.mp4")
         with av.open(str(movie)) as container:
@@ -147,10 +240,60 @@ class H3Tests(MediaTestCase):
             self.assertEqual(len(frames), 8)
             self.assertTrue(all(pixels > 75 for pixels in frames))
             audio = container.streams.audio[0]
-            self.assertAlmostEqual(float(audio.duration * audio.time_base), 8 / 24, delta=1 / 24)
+            self.assertEqual(round(float(audio.duration * audio.time_base) * 24000), 8000)
         self.assertTrue(events[-1][1]["stopped"])
         self.assertEqual(events[-1][1]["clips"][0]["filename"], movie.name)
         self.assertEqual(events[-1][1]["clips"][0]["type"], "output")
+
+    def test_tinyvae_preview_keeps_only_the_latest_draft(self):
+        events = self.start_chunk_resources()
+        PromptServer.instance.loop = asyncio.new_event_loop()
+        self.addCleanup(PromptServer.instance.loop.close)
+        preview = TinyVAEPreviewSession("tinyvae", None)
+        preview.vae = SimpleNamespace(decode=lambda latent: torch.zeros(2, 32, 32, 3))
+        model = SimpleNamespace(model=SimpleNamespace(process_latent_out=lambda latent: latent))
+        chunk = SimpleNamespace(index=0, start=0, emit_start=0, emit_end=2)
+        latent = torch.zeros(1, 1, 2, 2, 2)
+        preview.draft(model, latent, [latent.shape], chunk, 0, 2)
+        first, = get_cache().root.glob("draft-preview*.mp4")
+
+        with patch("mnodes_test.media.cache._remove_file", return_value=False):
+            preview.draft(model, latent, [latent.shape], chunk, 1, 2)
+            PromptServer.instance.loop.run_until_complete(asyncio.sleep(0))
+        second = get_cache().root / events[-1][1]["clips"][-1]["filename"]
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.is_file())
+        self.assertTrue(second.is_file())
+
+        PromptServer.instance.loop.run_until_complete(asyncio.sleep(1.1))
+        self.assertEqual(list(get_cache().root.glob("draft-preview*.mp4")), [second])
+        preview.finish(stopped=True)
+        self.assertTrue(second.is_file())
+        self.assertEqual(events[-1][1]["node"], "tinyvae")
+        self.assertEqual(events[-1][1]["clips"][0]["chunk"], 1)
+        self.assertTrue(events[-1][1]["finished"])
+
+    def test_tinyvae_wraps_only_the_connected_model_and_preserves_sampler_callback(self):
+        patched = SimpleNamespace(add_wrapper_with_key=lambda kind, key, wrapper: wrappers.append((kind, wrapper)))
+        wrappers, seen = [], []
+        model = SimpleNamespace(clone=lambda: patched)
+        preview = SimpleNamespace(draft=lambda *args: seen.append(("draft", args)))
+        chunk, shapes = object(), [torch.Size((1, 1, 1, 1, 1))]
+        marker = object()
+
+        class Executor:
+            class_obj = SimpleNamespace(model_patcher=patched)
+
+            def __call__(self, noise, latent, sampler, sigmas, mask, callback, disable_pbar, seed, *, latent_shapes):
+                callback(0, marker, None, 1)
+                return latent_shapes
+
+        self.assertIs(with_sampling_preview(model, preview, chunk), patched)
+        (_, wrapper), = wrappers
+        result = wrapper(Executor(), None, None, None, None, None, lambda *args: seen.append(("native", args)),
+                         False, None, shapes)
+        self.assertIs(result, shapes)
+        self.assertEqual(seen, [("native", (0, marker, None, 1)), ("draft", (patched, marker, shapes, chunk, 0, 1))])
 
     def test_direct_file_changes_invalidate_placements(self):
         source = self.source_video(23)
@@ -321,59 +464,60 @@ class H3Tests(MediaTestCase):
                         else:
                             self.assertNotIn(name, values)
 
-    def test_trim_previous_chunk_and_assemble_once(self):
+    def test_trim_previous_chunk_and_append_to_one_movie(self):
         timeline = Timeline(45, 22)
         plan = [chunk_window(timeline, i, start, written)
                 for i, (start, written) in enumerate(((0, 0), (17, 22), (34, 39)))]
-        with get_cache().scratch("test-chunks") as workspace:
-            written = 0
-            videos, segments = [], []
-            for chunk in plan:
-                path = workspace / f"chunk-{chunk.index}.mkv"
-                images = torch.full((chunk.end-chunk.start, 32, 64, 3), (1 + chunk.index) / 4)
-                images[..., 0] += torch.arange(len(images))[:, None, None] * .005
-                audio = {"waveform": torch.full((1, 2, len(images)*1000), (-1)**chunk.index / 4), "sample_rate": 24000}
-                count = chunk.emit_end - chunk.start
-                write_segment(path, images[:count], audio)
-                raw = InputImpl.VideoFromFile(str(path), duration=count / 24)
-                selected = MNodesTrimVideoReference.execute(raw, 1 if chunk.index == 0 else 6, 22).result[0]
-                segment = video_segment(selected, timeline.total_frames - written)
-                written += segment.count
-                videos.append(selected)
-                segments.append(segment)
-            previous = videos[1]
-            path = segments[1].path
-            self.assertEqual(written, 45)
-            self.assertEqual([(s.first, s.count) for s in segments], [(0, 22), (5, 17), (5, 6)])
-            self.assertIsNone(MNodesTrimVideoReference.execute(None, -5, 5).result[0])
-            before = set(workspace.glob("*"))
-            clip = MNodesTrimVideoReference.execute(previous, 3, 2).result[0]
-            tail = MNodesTrimVideoReference.execute(previous, -5, 5).result[0]
-            self.assertEqual(clip.get_active_trim_window(), (7/24, 2/24))
-            self.assertEqual(tail.get_active_trim_window(), (17/24, 5/24))
-            frames = read_video_window(tail, 0, 5, rgb16=True)
-            self.assertAlmostEqual(float(frames[0, :, :, 0].mean()), .585, places=4)
-            self.assertAlmostEqual(float(frames[-1, :, :, 0].mean()), .605, places=4)
-            self.assertEqual(set(workspace.glob("*")), before)
-            sound = read_audio_window(clip, 0, 2)
-            self.assertEqual(tuple(sound["waveform"].shape), (1, 2, 2000))
-            with self.assertRaisesRegex(ValueError, "outside the video's"):
-                MNodesTrimVideoReference.execute(previous, 23, 1)
-            preview = workspace / "preview-chunk-1.mp4"
-            preview_segment(path, preview, skip=5, count=17, fps=24)
-            with av.open(str(preview)) as clip:
-                self.assertEqual(sum(1 for _ in clip.decode(video=0)), 17)
-            result = assemble_movie(workspace, segments)
-            with av.open(str(result)) as movie:
-                brightness = [v.to_ndarray(format="rgb24").mean() for v in movie.decode(video=0)]
-            self.assertEqual(len(brightness), 45)
-            self.assertLess(brightness[21], 80)
-            self.assertGreater(brightness[22], 110)
-            self.assertLess(brightness[38], 150)
-            self.assertGreater(brightness[39], 175)
-            with av.open(str(result)) as movie:
-                stream = movie.streams.audio[0]
-                self.assertEqual(round(float(stream.duration * stream.time_base) * 24000), 45000)
+        written = 0
+        videos, segments = [], []
+        writer = MovieWriter(get_cache().allocate("movie", ".mp4"))
+        for chunk in plan:
+            path = get_cache().allocate("decoded-chunk", ".mkv")
+            images = torch.full((chunk.end-chunk.start, 32, 64, 3), (1 + chunk.index) / 4)
+            images[..., 0] += torch.arange(len(images))[:, None, None] * .005
+            audio = {"waveform": torch.full((1, 2, len(images)*1000), (-1)**chunk.index / 4), "sample_rate": 24000}
+            count = chunk.emit_end - chunk.start
+            write_segment(path, images[:count], audio)
+            raw = InputImpl.VideoFromFile(str(path), duration=count / 24)
+            selected = MNodesTrimVideoReference.execute(raw, 1 if chunk.index == 0 else 6, 22).result[0]
+            segment = video_segment(selected, timeline.total_frames - written)
+            writer.append(segment)
+            if chunk.index == 0:
+                with av.open(str(writer.path)) as preview:
+                    self.assertGreater(sum(1 for _ in preview.decode(video=0)), 0)
+            written += segment.count
+            videos.append(selected)
+            segments.append(segment)
+        previous = videos[1]
+        self.assertEqual(written, 45)
+        self.assertEqual([(s.first, s.count) for s in segments], [(0, 22), (5, 17), (5, 6)])
+        self.assertIsNone(MNodesTrimVideoReference.execute(None, -5, 5).result[0])
+        before = set(get_cache().root.glob("*"))
+        clip = MNodesTrimVideoReference.execute(previous, 3, 2).result[0]
+        tail = MNodesTrimVideoReference.execute(previous, -5, 5).result[0]
+        self.assertEqual(clip.get_active_trim_window(), (7/24, 2/24))
+        self.assertEqual(tail.get_active_trim_window(), (17/24, 5/24))
+        frames = read_video_window(tail, 0, 5, rgb16=True)
+        self.assertAlmostEqual(float(frames[0, :, :, 0].mean()), .585, places=4)
+        self.assertAlmostEqual(float(frames[-1, :, :, 0].mean()), .605, places=4)
+        self.assertEqual(set(get_cache().root.glob("*")), before)
+        sound = read_audio_window(clip, 0, 2)
+        self.assertEqual(tuple(sound["waveform"].shape), (1, 2, 2000))
+        with self.assertRaisesRegex(ValueError, "outside the video's"):
+            MNodesTrimVideoReference.execute(previous, 23, 1)
+        writer.close()
+        result = writer.path
+        self.assertEqual(list(get_cache().root.glob("*.mp4")), [result.path])
+        with av.open(str(result)) as movie:
+            brightness = [v.to_ndarray(format="rgb24").mean() for v in movie.decode(video=0)]
+        self.assertEqual(len(brightness), 45)
+        self.assertLess(brightness[21], 80)
+        self.assertGreater(brightness[22], 110)
+        self.assertLess(brightness[38], 150)
+        self.assertGreater(brightness[39], 175)
+        with av.open(str(result)) as movie:
+            stream = movie.streams.audio[0]
+            self.assertEqual(round(float((stream.start_time + stream.duration) * stream.time_base) * 24000), 45000)
 
     def test_aligned_overlap_uses_one_short_encode_for_guide_and_latent(self):
         chunk = chunk_window(Timeline(45, 22), 1, 17, 22)
@@ -407,23 +551,22 @@ class H3Tests(MediaTestCase):
     def test_interim_clip_can_be_a_reference_and_an_image_placement_without_a_copy(self):
         timeline = Timeline(45, 22)
         second = chunk_window(timeline, 1, 22, 22)
-        with get_cache().scratch("test-reference-handoff") as workspace:
-            path = workspace / "chunk-0000.mkv"
-            frames = torch.zeros(22, 32, 64, 3)
-            frames[-1] = .75
-            audio = {"waveform": torch.ones(1, 2, len(frames) * 1000), "sample_rate": 24000}
-            write_segment(path, frames, audio)
-            previous = InputImpl.VideoFromFile(str(path), duration=len(frames) / 24)
-            tail = MNodesTrimVideoReference.execute(previous, -5, 5).result[0]
-            last = MNodesTrimVideoReference.execute(previous, -1, 1).result[0]
-            files = set(workspace.glob("*"))
-            placement = h3nodes.H3PlaceImage.execute(last, 23)[0][0]
-            image = h3nodes.backed(last, "image", {}, "ref_images.ref_image_0")
-            self.assertEqual(placement.media, image)
-            images, videos, _, audios = engine.reference_windows({"ref_image_0": image},
-                {"ref_video_0": tail}, {}, {"ref_audio_0": tail},
-                chunk=second, local={"ref_video_0", "ref_audio_0"})
-            self.assertEqual(set(workspace.glob("*")), files)
-            self.assertAlmostEqual(float(images["ref_image_0"].mean()), .75, places=4)
-            self.assertEqual(len(videos["ref_video_0"]), 5)
-            self.assertEqual(audios["ref_audio_0"]["waveform"].shape[-1], 5000)
+        path = get_cache().allocate("decoded-chunk", ".mkv")
+        frames = torch.zeros(22, 32, 64, 3)
+        frames[-1] = .75
+        audio = {"waveform": torch.ones(1, 2, len(frames) * 1000), "sample_rate": 24000}
+        write_segment(path, frames, audio)
+        previous = InputImpl.VideoFromFile(str(path), duration=len(frames) / 24)
+        tail = MNodesTrimVideoReference.execute(previous, -5, 5).result[0]
+        last = MNodesTrimVideoReference.execute(previous, -1, 1).result[0]
+        files = set(get_cache().root.glob("*"))
+        placement = h3nodes.H3PlaceImage.execute(last, 23)[0][0]
+        image = h3nodes.backed(last, "image", {}, "ref_images.ref_image_0")
+        self.assertEqual(placement.media, image)
+        images, videos, _, audios = engine.reference_windows({"ref_image_0": image},
+            {"ref_video_0": tail}, {}, {"ref_audio_0": tail},
+            chunk=second, local={"ref_video_0", "ref_audio_0"})
+        self.assertEqual(set(get_cache().root.glob("*")), files)
+        self.assertAlmostEqual(float(images["ref_image_0"].mean()), .75, places=4)
+        self.assertEqual(len(videos["ref_video_0"]), 5)
+        self.assertEqual(audios["ref_audio_0"]["waveform"].shape[-1], 5000)

@@ -1,9 +1,10 @@
 from comfy_api.latest import Caching, ComfyExtension
 from server import PromptServer
 from .media.routes import register_routes
-from .video.nodes import MNodesLoadVideo
+from .audio.nodes import MNodesAudioToTensor, MNodesLoadAudio
+from .video.nodes import MNodesLoadVideo, MNodesTensorBatchToVideo, MNodesVideoToTensorBatch
 from .video.reference import MNodesTrimVideoReference
-from .image.nodes import MNodesImageToTensor, MNodesLoadImage
+from .image.nodes import MNodesImageToTensor, MNodesLoadImage, MNodesTensorToImage
 from .workflow.cache import WorkflowCache
 from .minimax.nodes import NODES as H3_NODES
 from .minimax.chunk_nodes import NODES as CHUNK_NODES
@@ -20,7 +21,8 @@ class MNodesExtension(ComfyExtension):
         await Caching().register_provider(WorkflowCache(PromptServer.instance))
 
     async def get_node_list(self):
-        return [MNodesLoadVideo, MNodesTrimVideoReference, MNodesLoadImage, MNodesImageToTensor,
+        return [MNodesLoadVideo, MNodesTrimVideoReference, MNodesLoadImage, MNodesImageToTensor, MNodesLoadAudio, MNodesAudioToTensor,
+                MNodesTensorToImage, MNodesVideoToTensorBatch, MNodesTensorBatchToVideo,
                 *H3_NODES, *CHUNK_NODES, H3TinyVAEPreview]
 
 

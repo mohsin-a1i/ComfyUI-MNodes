@@ -1,12 +1,37 @@
 """File-backed video preparation and frame extraction."""
 
+import math
+import re
+
 import av
 
-from .cache import get_cache
+from .cache import FileKey, get_cache
 from .downloads import AUTO_SOURCE, inspect_url, select_source, stream_input
 from .ffmpeg import geometry_filters, run_ffmpeg
 from .geometry import geometry
 from .paths import resolve_media
+
+
+def parse_timestamp(value):
+    """Accept native text timestamps and seconds from existing workflows."""
+    try:
+        text = value.strip() if isinstance(value, str) else value
+        if isinstance(text, str) and ":" in text:
+            if not re.fullmatch(r"(?:[0-9]+:){1,2}[0-9]+(?:\.[0-9]+)?", text):
+                raise ValueError
+            parts = [float(part) for part in text.split(":")]
+            if any(part >= 60 for part in parts[1:]):
+                raise ValueError
+            seconds = 0
+            for part in parts:
+                seconds = seconds * 60 + part
+        else:
+            seconds = float(text)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("Use a nonnegative trim time in seconds, MM:SS, or HH:MM:SS.")
 
 
 def _stream_sources(streams, describe):
@@ -35,7 +60,7 @@ def inspect_source(source, cookies_file="", video_source=AUTO_SOURCE):
 
 def _boundary_frame(info, identity, start, end, size, fps, end_frame, cookies_file, cancelled, video_source):
     remote = info["path"].startswith(("http://", "https://"))
-    def write(target, workspace):
+    def write(target):
         # Decode only a short tail for the last frame. Preserve the trim-relative FPS phase.
         seek = max(start, end - max(1, 2 / info["fps"])) if end_frame else start
         filters = [f"setpts=PTS+({seek-start})/TB", *geometry_filters(size), *([f"fps={fps}"] if fps is not None else [])]
@@ -46,8 +71,8 @@ def _boundary_frame(info, identity, start, end, size, fps, end_frame, cookies_fi
         # Updating one pending PNG keeps memory bounded even for variable-rate sources.
         args += ["-update", "1"] if end_frame else ["-frames:v", "1"]
         run_ffmpeg([*args, target], cancelled=cancelled)
-    return get_cache().build("video-frame", ".png", write,
-        sources=([resolve_media(cookies_file)] if cookies_file else []) + ([] if remote else [resolve_media(info["path"])]),
+    sources = [] if remote else [resolve_media(info["path"])]
+    return get_cache().build("video-frame", ".png", write, sources=sources,
         settings={"source": identity if remote else None, "start": float(start), "end": float(end),
                   "geometry": size, "fps": fps, "boundary": "last" if end_frame else "first",
                   **({"video_source": video_source} if video_source != AUTO_SOURCE else {})})
@@ -75,8 +100,8 @@ def prepare_video(source, start, end, crop, megapixels=0, format="none", *,
         size["width"], size["height"]) == (details["width"], details["height"])
     multiple_tracks = len(details["video_sources"]) > 1 or len(details["audio_sources"]) > 1
     if unchanged and not multiple_tracks:
-        return path
-    def write(target, workspace):
+        return source if isinstance(source, FileKey) else path
+    def write(target):
         args = ["-ss", str(start), "-i", str(path)]
         if end is not None:
             args += ["-t", str(end - start)]
@@ -94,13 +119,32 @@ def prepare_video(source, start, end, crop, megapixels=0, format="none", *,
 
 def output_frame_file(source, start, end, crop, megapixels=0, format="none", end_frame=False, cookies_file="", cancelled=None,
                       *, video_source=AUTO_SOURCE):
+    identity = str(source)
+    remote = identity.lower().startswith(("http://", "https://"))
+    if remote:
+        cached = get_cache().find_requested("video-frame", source=identity, boundary="last" if end_frame else "first")
+        if cached:
+            return cached
+    else:
+        cookies_file = ""
     info = inspect_source(source, cookies_file, video_source)
+    if remote:
+        rate = 24 if format == "minimax" else info["fps"]
+        start = _rounded_frame_boundary(start, rate)
+        if end is not None:
+            end = _rounded_frame_boundary(end, rate)
     end = min(info["duration"], end if end is not None else info["duration"])
     if start < 0 or start >= end:
         raise ValueError("The end time must be after the start time.")
     size = geometry(info["width"], info["height"], crop, megapixels, format, video=True)
     fps = 24 if format == "minimax" and info["fps"] != 24 else None
-    return _boundary_frame(info, str(source), start, end, size, fps, end_frame, cookies_file, cancelled, video_source)
+    return _boundary_frame(info, identity, start, end, size, fps, end_frame, cookies_file, cancelled, video_source)
+
+
+def _rounded_frame_boundary(seconds, fps):
+    # Saved timestamps show milliseconds. Recover the exact frame boundary when within that precision.
+    boundary = round(seconds * fps) / fps
+    return boundary if abs(boundary - seconds) <= 0.000500001 else seconds
 
 
 def video_details(path):

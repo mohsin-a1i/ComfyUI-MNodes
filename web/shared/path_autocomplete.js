@@ -1,76 +1,66 @@
 import { api } from "/scripts/api.js";
+import { onTextCommit } from "./text_input.js";
 
-// Keep the native text widget and prompt; add suggestions only while editing it.
-export function addPathAutocomplete(widget, kind) {
-    const previous = widget.onPointerDown;
-    let dialog;
-    widget.onPointerDown = function (pointer, node, canvas) {
-        const event = pointer?.eDown;
-        if (!event || !canvas?.prompt) return previous?.apply(this, arguments) || false;
-        if (dialog?.isConnected) return true;
-        dialog = canvas.prompt(widget.label || widget.name, widget.value || "", value => {
-            widget.value = value;
-            widget.callback?.(value, canvas, node);
-            node.graph?.change();
-            node.setDirtyCanvas(true, true);
-        }, event);
-        dialog.classList.add("litegraph", "litesearchbox", "rounded");
-        const input = dialog.querySelector("input.value");
-        const helper = document.createElement("div");
-        helper.className = "helper";
-        helper.setAttribute("role", "listbox");
-        dialog.append(helper);
-        let controller, selected = -1, choices = [];
-        const close = dialog.close.bind(dialog);
-        dialog.close = () => { controller?.abort(); close(); dialog = undefined; };
-        function choose(value) {
-            input.value = value;
-            dialog.is_modified = true;
-            if (value.endsWith("/")) { input.focus(); suggest(); }
-            else dialog.querySelector("button").click();
+let nextList = 0;
+
+// The widget stays a ComfyUI STRING. The browser renders and navigates its suggestions.
+export function addPathAutocomplete(widget, kind, commit) {
+    const list = document.createElement("datalist");
+    list.id = "mnodes-paths-" + ++nextList;
+    document.body.append(list);
+    let request, dialog;
+
+    async function suggest(value) {
+        request?.abort();
+        const query = String(value ?? "").trim().replaceAll("\\", "/");
+        if (/^https?:\/\//i.test(query)) {
+            list.replaceChildren();
+            return;
         }
-        async function suggest() {
-            controller?.abort();
-            helper.replaceChildren();
-            choices = []; selected = -1;
-            const query = input.value.trim().replaceAll("\\", "/");
-            if (/^https?:\/\//i.test(query)) return;
-            const pending = new AbortController();
-            controller = pending;
-            try {
-                const response = await api.fetchApi("/mnodes/media/paths?" + new URLSearchParams({kind, query}), {signal: pending.signal});
-                if (!response.ok) return;
-                const paths = await response.json();
-                if (pending.signal.aborted || !dialog?.isConnected) return;
-                for (const path of paths) {
-                    const item = document.createElement("div");
-                    item.className = "litegraph lite-search-item" + (path.endsWith("/") ? " is-dir" : "");
-                    item.textContent = path;
-                    item.setAttribute("role", "option");
-                    item.addEventListener("mousedown", event => event.preventDefault());
-                    item.addEventListener("click", () => choose(path));
-                    helper.append(item);
-                    choices.push({path, item});
-                }
-            } catch (error) {
-                if (error.name !== "AbortError") console.warn("Could not load path suggestions", error);
-            }
+        const pending = new AbortController();
+        request = pending;
+        try {
+            const response = await api.fetchApi("/mnodes/media/paths?" + new URLSearchParams({kind, query}), {signal: pending.signal});
+            if (!response.ok) return;
+            const paths = await response.json();
+            if (pending.signal.aborted) return;
+            list.replaceChildren(...paths.map(path => {
+                const option = document.createElement("option");
+                option.value = path;
+                return option;
+            }));
+        } catch (error) {
+            if (error.name !== "AbortError") console.warn("Could not load path suggestions", error);
         }
-        input.addEventListener("input", suggest);
-        input.addEventListener("keydown", event => {
-            if ((event.key === "ArrowDown" || event.key === "ArrowUp") && choices.length) {
-                event.preventDefault(); event.stopImmediatePropagation();
-                if (selected >= 0) choices[selected].item.removeAttribute("aria-selected");
-                selected = (selected + (event.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length;
-                choices[selected].item.setAttribute("aria-selected", "true");
-                choices[selected].item.scrollIntoView({block: "nearest"});
-            } else if ((event.key === "Enter" || event.key === "Tab") && selected >= 0) {
-                event.preventDefault(); event.stopImmediatePropagation();
-                choose(choices[selected].path);
-            }
-        }, true);
-        suggest();
-        return true;
+    }
+
+    onTextCommit(widget, value => {
+        if (typeof value !== "string" || !value.endsWith("/") || /^https?:\/\//i.test(value)) commit(value);
+    });
+    const focus = widget.options.onFocus;
+    Object.assign(widget.options, {
+        list: list.id,
+        autocomplete: "off",
+        onFocus(event) { focus(); suggest(event.currentTarget.value); },
+        onInput(event) { suggest(event.currentTarget.value); },
+    });
+
+    // Classic canvas text widgets open ComfyUI's own text prompt.
+    const click = widget.onClick;
+    widget.onClick = function (options) {
+        const {e, canvas} = options;
+        if (!canvas?.prompt || !e) return click?.call(this, options);
+        dialog = canvas.prompt(this.label || this.name, this.value ?? "", value => this.setValue(value, options), e);
+        const input = dialog?.querySelector("input");
+        if (!input) return;
+        input.setAttribute("list", list.id);
+        input.setAttribute("autocomplete", "off");
+        input.addEventListener("input", () => suggest(input.value));
+        suggest(input.value);
     };
-    return () => { if (dialog?.isConnected) dialog.close(); };
+    return () => {
+        request?.abort();
+        list.remove();
+        if (dialog?.isConnected) dialog.close();
+    };
 }

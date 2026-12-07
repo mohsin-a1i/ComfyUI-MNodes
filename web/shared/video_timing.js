@@ -1,3 +1,5 @@
+import { onTextCommit } from "./text_input.js";
+
 export function timestamp(seconds) {
     const milliseconds = Math.max(0, Math.round((Number(seconds) || 0) * 1000));
     const hours = Math.floor(milliseconds / 3600000);
@@ -7,8 +9,9 @@ export function timestamp(seconds) {
 }
 
 export function parseTimestamp(value) {
+    if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : undefined;
     const text = String(value).trim();
-    if (/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
+    if (/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) {
         const seconds = Number(text);
         return Number.isFinite(seconds) ? seconds : undefined;
     }
@@ -19,18 +22,31 @@ export function parseTimestamp(value) {
     return Number.isFinite(seconds) ? seconds : undefined;
 }
 
-export function timestampInput(widget) {
-    Object.defineProperty(widget, "_displayValue", {configurable: true, get: () => timestamp(widget.value)});
-    const onClick = widget.onClick;
-    widget.onClick = function (options) {
-        const {e, node, canvas} = options;
-        const x = e.canvasX - node.pos[0], width = this.width || node.size[0];
-        if (x < 40 || x > width - 40) return onClick.call(this, options);
-        canvas.prompt("", timestamp(this.value), value => {
-            const seconds = parseTimestamp(value);
-            if (seconds !== undefined) this.setValue(seconds, options);
-        }, e);
+export function timestampInput(widget, commit) {
+    let seconds, display;
+    const read = () => widget.value === display ? seconds : parseTimestamp(widget.value);
+    const write = value => {
+        seconds = value;
+        display = timestamp(value);
+        widget.value = display;
     };
+    onTextCommit(widget, value => {
+        if (value === display) return;
+        const parsed = parseTimestamp(value);
+        if (parsed === undefined) {
+            widget.value = display;
+            return;
+        }
+        write(parsed);
+        commit(parsed);
+    });
+    widget.options.onKeydown = event => {
+        if (event.key === "Enter" && !event.isComposing) event.currentTarget.blur();
+    };
+    // The workflow shows a timestamp, while the prompt keeps the exact frame boundary.
+    widget.serializeValue = () => read() ?? widget.value;
+    write(parseTimestamp(widget.value) ?? 0);
+    return {read, write};
 }
 
 // first/last are zero-based boundaries; last is exclusive.
@@ -45,6 +61,69 @@ export function videoTrim(duration, fps, first, last, changed = "end") {
     return {fps, sourceFrames, sourceDuration: duration, first, last, frameCount: last - first,
         start: first / fps, lastTime: (last - 1) / fps,
         end: last === sourceFrames ? duration : last / fps, duration: (last - first) / fps};
+}
+
+// A boundary edit shows its frame. The next play starts the selected clip.
+export function attachTrimPlayback(player, currentTrim, sync) {
+    let restart = true, frame;
+
+    function showBoundary(edge = "start") {
+        restart = true;
+        player.pause();
+        const trim = currentTrim();
+        if (trim && player.readyState) {
+            player.currentTime = edge === "end" ? trim.lastTime : trim.start;
+        }
+    }
+
+    function stopAtEnd(time) {
+        const trim = currentTrim();
+        if (trim && !player.paused && !player.seeking && time >= trim.end) showBoundary("end");
+    }
+
+    function followFrames() {
+        if (frame !== undefined || player.paused || !player.requestVideoFrameCallback) return;
+        frame = player.requestVideoFrameCallback((_now, {mediaTime}) => {
+            frame = undefined;
+            stopAtEnd(mediaTime);
+            sync();
+            followFrames();
+        });
+    }
+
+    function onPause() {
+        if (player.paused && frame !== undefined) {
+            player.cancelVideoFrameCallback(frame);
+            frame = undefined;
+        }
+        sync();
+    }
+
+    player.addEventListener("play", () => { sync(); followFrames(); });
+    player.addEventListener("pause", onPause);
+    player.addEventListener("ended", () => { restart = true; onPause(); });
+    player.addEventListener("timeupdate", () => { stopAtEnd(player.currentTime); sync(); });
+    player.addEventListener("seeked", sync);
+
+    return {
+        showBoundary,
+        seek(time) {
+            const trim = currentTrim();
+            if (!trim || !player.readyState) return;
+            restart = false;
+            player.currentTime = Math.max(trim.start, Math.min(trim.lastTime, time));
+        },
+        toggle() {
+            if (!player.paused) return player.pause();
+            const trim = currentTrim();
+            if (!trim || !player.readyState) return;
+            if (restart || player.currentTime < trim.start || player.currentTime >= trim.end) {
+                player.currentTime = trim.start;
+            }
+            restart = false;
+            return player.play();
+        },
+    };
 }
 
 export function playbackPosition(time, trim) {

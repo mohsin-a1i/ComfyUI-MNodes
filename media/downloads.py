@@ -1,25 +1,30 @@
 """Resolve remote video and download reusable sections at source quality."""
 
+from contextlib import nullcontext
 from http.cookiejar import MozillaCookieJar
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import av
 
-from .cache import get_cache, source_record
+from .cache import get_cache
 from .ffmpeg import bundled_ffmpeg, run_ffmpeg
 from .paths import resolve_media
+from .processes import run_media_process
+
+
+_BIN_DIR = Path(__file__).resolve().parents[1] / "bin"
 
 
 def _binary():
-    bundled = Path(__file__).resolve().parents[1] / "bin" / "yt-dlp.exe"
+    bundled = _BIN_DIR / "yt-dlp.exe"
     if os.name == "nt" and bundled.is_file():
         return str(bundled)
     binary = shutil.which("yt-dlp")
@@ -28,16 +33,19 @@ def _binary():
     raise ValueError("Install yt-dlp to load URL videos.")
 
 
-def _cookies(value, workspace):
-    if not value:
-        return []
-    target = workspace / "cookies.txt"
-    shutil.copyfile(resolve_media(value), target)
-    return ["--cookies", str(target)]
+def _yt_dlp_command(cookies_file=""):
+    args = [_binary(), "--no-playlist", "--no-cache-dir"]
+    # yt-dlp enables Deno by default. Node needs to be opted in.
+    if shutil.which("node"):
+        args += ["--js-runtimes", "node"]
+    if cookies_file:
+        args += ["--cookies", str(resolve_media(cookies_file))]
+    return args
 
 
 _info = {}
 _info_lock = threading.Lock()
+_cookie_locks = WeakValueDictionary()
 
 _USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:160.0) Gecko/20100101 Firefox/160.0"
 _HLS_PROTOCOLS = ("m3u8", "m3u8_native")
@@ -56,8 +64,27 @@ _HLS_OPTIONS = {
 }
 
 
+def cookie_access(cookies_file):
+    if not cookies_file:
+        return nullcontext()
+    path = resolve_media(cookies_file)
+    # yt-dlp reads the jar on startup and may replace its contents on exit.
+    with _info_lock:
+        return _cookie_locks.setdefault(path, threading.RLock())
+
+
 def _is_hls(url):
     return urlsplit(url).path.lower().endswith(".m3u8")
+
+
+def is_googlevideo_url(url):
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        return (parts.scheme == "https" and (host == "googlevideo.com" or host.endswith(".googlevideo.com"))
+                and parts.port in (None, 443) and parts.username is None)
+    except ValueError:
+        return False
 
 
 def _request_headers(url):
@@ -92,8 +119,9 @@ def _stream_options(url, headers=None, cookies_file=None, *, hls=False):
     options = dict(_HLS_OPTIONS) if hls or _is_hls(url) else {}
     options.update(rw_timeout="15000000", headers="".join(f"{name}: {value}\r\n" for name, value in headers.items()))
     if cookies_file:
-        jar = MozillaCookieJar(str(resolve_media(cookies_file)))
-        jar.load(ignore_discard=True)
+        with cookie_access(cookies_file):
+            jar = MozillaCookieJar(str(resolve_media(cookies_file)))
+            jar.load(ignore_discard=True)
         # Keep domain and path scoping when FFmpeg follows the playlist's segment URLs.
         cookies = "\n".join(f"{cookie.name}={cookie.value}; path={cookie.path}; domain={cookie.domain};"
                             + ("" if cookie.domain_specified else f" @hostonly={cookie.domain};")
@@ -179,10 +207,20 @@ def _preview_options(url, data, videos):
 
     if hls:
         stream = max(hls, key=hls_rank)
-        options["hls"] = stream.get("manifest_url") or stream["url"]
+        # A muxed YouTube rendition can play by itself at the selected resolution.
+        muxed_youtube = (is_googlevideo_url(stream["url"]) and _has_audio(stream)
+                         and stream.get("manifest_url") not in audio_manifests)
+        options["hls"] = stream["url"] if muxed_youtube else stream.get("manifest_url") or stream["url"]
         options["hls_rendition"] = stream["url"]
-        options["hls_has_audio"] = hls_rank(stream)[0]
-        options["prefer_hls"] = not direct or hls_rank(stream) > (_direct_audio(direct, separate), *_preview_rank(direct))
+        stream_rank = hls_rank(stream)
+        options["hls_has_audio"] = stream_rank[0]
+        if not direct:
+            options["prefer_hls"] = True
+        else:
+            direct_rank = (_direct_audio(direct, separate), *_preview_rank(direct))
+            # At the same preview quality, YouTube's muxed HLS keeps audio on the video clock.
+            options["prefer_hls"] = stream_rank > direct_rank or (
+                muxed_youtube and not _has_audio(direct) and stream_rank == direct_rank)
 
     if any(_has_audio(item) for item in [*videos, *audio_only]) or audio_manifests:
         options["has_audio"] = True
@@ -227,15 +265,12 @@ def _audio_label(item):
 
 
 def _inspect_url(url, cookies_file):
-    cookie = source_record(resolve_media(cookies_file)) if cookies_file else None
-    key = (url, json.dumps(cookie, sort_keys=True))
     with _info_lock:
-        if key in _info and time.monotonic() - _info[key][0] < 60:
-            return _info[key][1]
-    with get_cache().scratch("url-inspection") as workspace:
-        result = subprocess.run([_binary(), "--no-playlist", "--no-cache-dir", "--dump-single-json", "--skip-download", *_QUALITY_ARGS,
-                                 *_yt_dlp_headers(url), *_cookies(cookies_file, workspace), "--", url],
-                                capture_output=True, timeout=60)
+        if url in _info and time.monotonic() - _info[url][0] < 60:
+            return _info[url][1]
+    with cookie_access(cookies_file):
+        result = run_media_process([*_yt_dlp_command(cookies_file), "--dump-single-json", "--skip-download",
+                                    *_QUALITY_ARGS, *_yt_dlp_headers(url), "--", url], timeout=60)
     if result.returncode:
         raise ValueError(_download_error(result.stderr.decode(errors="replace"), "Could not inspect URL."))
     data = json.loads(result.stdout)
@@ -274,7 +309,7 @@ def _inspect_url(url, cookies_file):
     common = {"http_headers": data.get("http_headers")}
     result = (info, selected, videos, audios, common)
     with _info_lock:
-        _info[key] = (time.monotonic(), result)
+        _info[url] = (time.monotonic(), result)
         if len(_info) > 32:
             del _info[next(iter(_info))]
     return result
@@ -307,10 +342,13 @@ def _access_denied(error):
 
 
 def _download_error(error, default):
+    if "sign in to confirm" in error.casefold() and "[youtube]" in error.casefold():
+        return "YouTube requires sign-in for this video. Select a valid YouTube cookies file in cookies_file."
     if _access_denied(error):
         return ("The video host denied ComfyUI access (HTTP 401 or 403). "
                 "Use a source the host authorizes for download, or load a local copy.")
-    return error.strip() or default
+    return next((line.removeprefix("ERROR: ").strip() for line in reversed(error.splitlines())
+                 if line.startswith("ERROR: ")), error.strip() or default)
 
 
 def _selected_streams(url, cookies_file, video_source, audio_source):
@@ -344,10 +382,9 @@ def download_video(url, start, end, cookies_file="", *, video_source=AUTO_SOURCE
         raise ValueError("Use an HTTP or HTTPS video URL.")
     if start < 0 or (end is not None and end <= start):
         raise ValueError("The end time must be after the start time.")
-    sources = [resolve_media(cookies_file)] if cookies_file else []
     selected = {name: choice for name, choice in (("video_source", video_source), ("audio_source", audio_source))
                 if choice != AUTO_SOURCE}
-    def write(target, workspace):
+    def write(target):
         if selected or _is_hls(url):
             try:
                 if selected:
@@ -359,20 +396,23 @@ def download_video(url, start, end, cookies_file="", *, video_source=AUTO_SOURCE
             except ValueError as error:
                 raise ValueError(_download_error(str(error), "Video download failed.")) from None
             return
-        args = [_binary(), "--no-playlist", "--no-cache-dir", "--ffmpeg-location", bundled_ffmpeg(),
+        download = get_cache().allocate("video-download", "", directory=True)
+        staging = download.path
+        args = [*_yt_dlp_command(cookies_file), "--ffmpeg-location", bundled_ffmpeg(),
                 *_QUALITY_ARGS, "-f", "bv*+ba/b",
-                "--merge-output-format", "mkv", "--remux-video", "mkv", "-o", str(workspace / "video.%(ext)s")]
+                "--merge-output-format", "mkv", "--remux-video", "mkv", "-o", str(staging / "source-video.%(ext)s")]
         if start or end is not None:
             args += ["--download-sections", f"*{start}-{end if end is not None else 'inf'}", "--force-keyframes-at-cuts"]
-        result = subprocess.run([*args, *_yt_dlp_headers(url), *_cookies(cookies_file, workspace), "--", url],
-                                capture_output=True)
+        with cookie_access(cookies_file):
+            result = run_media_process([*args, *_yt_dlp_headers(url), "--", url])
         if result.returncode:
             raise ValueError(_download_error(result.stderr.decode(errors="replace"), "Video download failed."))
-        files = list(workspace.glob("video.*"))
+        files = list(staging.glob("source-video.*"))
         if len(files) != 1:
             raise ValueError("Download did not produce one video file.")
         # yt-dlp already produced the requested container; publish it without another media copy.
         os.replace(files[0], target)
-    return get_cache().build("download-video", ".mkv", write, sources=sources,
+        download.store.discard(download)
+    return get_cache().build("download-video", ".mkv", write,
         settings={"url": url, "start": float(start), "end": float(end) if end is not None else None,
                   "quality": DOWNLOAD_QUALITY, **selected})

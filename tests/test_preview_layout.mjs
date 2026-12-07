@@ -1,25 +1,32 @@
 import assert from "node:assert/strict";
-import { fitPreview, previewHeight } from "../web/shared/preview_layout.js";
+import { addPreviewWidget, fitPreview } from "../web/shared/preview_layout.js";
 
-for (const [width, height] of [[640, 480], [1920, 1080], [480, 960]]) {
-    const nodeWidth = 420;
-    const container = {style: {}, clientWidth: nodeWidth - 20, clientHeight: previewHeight(nodeWidth, width, height) - 20};
+for (const [width, height, availableWidth, availableHeight, expected] of [
+    [640, 480, 400, 220, [880 / 3, 220]],
+    [1920, 1080, 320, 600, [320, 180]],
+    [480, 960, 400, 220, [110, 220]],
+]) {
+    const container = {style: {}, clientWidth: availableWidth, clientHeight: availableHeight};
     const media = {style: {}}, surface = {style: {}};
     fitPreview(container, media, surface, width, height);
-    assert.equal(media.style.left, "0px");
-    assert.equal(media.style.top, "0px");
-    assert.equal(parseFloat(media.style.width), container.clientWidth);
-    assert.equal(parseFloat(media.style.height), container.clientHeight);
+    const fittedWidth = parseFloat(media.style.width), fittedHeight = parseFloat(media.style.height);
+    assert.ok(Math.abs(fittedWidth - expected[0]) < 1e-8);
+    assert.ok(Math.abs(fittedHeight - expected[1]) < 1e-8);
+    assert.equal(parseFloat(media.style.left), (availableWidth - fittedWidth) / 2);
+    assert.equal(parseFloat(media.style.top), (availableHeight - fittedHeight) / 2);
+    assert.deepEqual(container.style, {});
     for (const key of ["left", "top", "width", "height"]) assert.equal(media.style[key], surface.style[key]);
 }
 
-const media = {style: {}}, surface = {style: {}};
-const container = {style: {}, clientWidth: 400, clientHeight: 220};
-fitPreview(container, media, surface, 640, 480);
-assert.equal(parseFloat(media.style.width) / parseFloat(media.style.height), 640 / 480);
-assert.equal(media.style.width, surface.style.width);
-assert.equal(media.style.height, surface.style.height);
-assert.equal(media.style.width, "400px");
-assert.equal(media.style.height, "300px");
-assert.equal(container.style.height, "300px");
-console.log("Preview layout preserves aspect ratio and aligns the crop surface.");
+const widget = {};
+const node = {
+    setSize() { assert.fail("Previews must not resize the node"); },
+    addDOMWidget(_name, _type, _panel, options) {
+        assert.equal(options.getMinHeight(), 0);
+        assert.equal(options.getMaxHeight, undefined);
+        return widget;
+    },
+};
+addPreviewWidget(node, "preview", "video-preview", {});
+assert.equal(widget.serialize, false);
+console.log("Previews fit both axes and keep the crop overlay aligned without changing layout dimensions.");

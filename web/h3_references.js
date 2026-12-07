@@ -8,8 +8,10 @@ const outputIndexes = new Map();
 const startUpdates = new WeakMap();
 
 function closesStart(end, start) {
-    const chunk = end.inputs.findIndex(input => input.name === "chunk");
-    const pending = [end.getInputNode(chunk)], seen = new Set();
+    const pending = [], seen = new Set();
+    end.inputs.forEach((input, index) => {
+        if (["images", "audio"].includes(input.name)) pending.push(end.getInputNode(index));
+    });
     while (pending.length) {
         const node = pending.pop();
         if (node === start) return true;

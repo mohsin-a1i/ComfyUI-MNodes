@@ -2,7 +2,8 @@
 
 from comfy_api.latest import io
 
-from ..media.image import image_info, prepare_image
+from ..media.cache import cache_token
+from ..media.image import image_info, image_source, prepare_image
 from ..media.types import media_ref
 from ..media.windows import read_image
 from ..workflow.cache import loader_files
@@ -41,10 +42,28 @@ class MNodesLoadImage(io.ComfyNode):
 class MNodesImageToTensor(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        return io.Schema(node_id="MNodesImageToTensor", display_name="MNodes Image to Tensor", category="MNodes/image",
+        return io.Schema(node_id="MNodesImageToTensor", display_name="Image to Tensor", category="MNodes/image",
             description="Decode a file-backed MNodes image or video frame into a native ComfyUI IMAGE.",
             inputs=[io.Custom("MN_IMAGE").Input("image")], outputs=[io.Image.Output("image")])
 
     @classmethod
     def execute(cls, image):
         return io.NodeOutput(read_image(image))
+
+
+class MNodesTensorToImage(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="MNodesTensorToImage", display_name="Tensor to Image", category="MNodes/image",
+            description="Cache one native RGB or RGBA IMAGE as a file-backed PNG.",
+            hidden=[io.Hidden.prompt, io.Hidden.unique_id],
+            inputs=[io.Image.Input("image")], outputs=[io.Custom("MN_IMAGE").Output("image")])
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return cache_token()
+
+    @classmethod
+    @loader_files
+    def execute(cls, image):
+        return io.NodeOutput(media_ref("image", image_source(image)))

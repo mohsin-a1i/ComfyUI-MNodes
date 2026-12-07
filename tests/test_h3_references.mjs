@@ -50,11 +50,11 @@ extension.beforeRegisterNodeDef(Node, {
     name: START, output_name: schemaOutputs.map(([name]) => name), output: schemaOutputs.map(([, type]) => type),
 });
 for (const side of [START, END]) {
-    const start = new Node(START), end = new Node(END), writer = new Node("H3WriteChunkVideo");
-    writer.inputs = [{name: "images"}];
-    writer.links.set("images", {id: 1, source: start});
-    end.inputs.unshift({name: "chunk"});
-    end.links.set("chunk", {id: 2, source: writer});
+    const start = new Node(START), end = new Node(END), decoder = new Node("DecodeChunk");
+    decoder.inputs = [{name: "latent"}];
+    decoder.links.set("latent", {id: 1, source: start});
+    end.inputs.unshift({name: "images"}, {name: "audio"});
+    end.links.set("images", {id: 2, source: decoder});
     start.graph = end.graph = {findNodesByType: type => [start, end].filter(node => node.comfyClass === type)};
     extension.nodeCreated(start);
     extension.nodeCreated(end);
