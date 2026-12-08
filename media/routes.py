@@ -8,7 +8,7 @@ from pathlib import Path
 from aiohttp import web
 import av
 
-from .audio import prepare_audio
+from .audio import prepare_audio_preview
 from .cache import preview_writes, reusable_files
 from .downloads import AUTO_SOURCE, PREVIEW_MAX_HEIGHT
 from .geometry import geometry
@@ -135,5 +135,5 @@ def register_routes(server):
     def audio_preview(query):
         source, stream = query.get("source", ""), int(query.get("stream", 0))
         with preview_writes(), reusable_files({"audio-trim": audio_preview_request(source, stream)}):
-            return prepare_audio(source, stream_index=stream)
+            return prepare_audio_preview(source, stream_index=stream)
 
